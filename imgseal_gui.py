@@ -34,7 +34,7 @@ import struct
 import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 try:
     from PIL import Image, ImageDraw, ImageFilter, ImageTk
@@ -182,24 +182,21 @@ def _unique_subdir(parent, name):
     return cand
 
 
-def seal_images_batch(paths, rel_boxes, password, out_dir, mk_sub=True,
+def seal_images_batch(items, password, out_dir, mk_sub=True,
                       mode=MODE_MOSAIC, strength=14, on_progress=None):
-    """批量封存。同一组相对框按比例套到每张图上。
+    """批量封存。items = [(path, boxes_abs), ...] —— 每张图用自己在图上画的框。
 
     返回 (ok, fail)；ok 里每项是 (src, out, key, n_rect, px)。
-    单张失败不影响其余，失败项带原因进 fail。
+    单张失败不影响其余，失败项带原因进 fail；没画框的图直接跳过并记入 fail。
     """
     ok, fail = [], []
-    total = len(paths)
-    for i, p in enumerate(paths, 1):
+    total = len(items)
+    for i, (p, boxes) in enumerate(items, 1):
         if on_progress:
             on_progress(i, total, os.path.basename(p))
         try:
-            with Image.open(p) as probe:
-                W, H = probe.size
-            boxes = rel_to_boxes(rel_boxes, W, H)
             if not boxes:
-                raise ValueError("框在这张图上无效")
+                raise ValueError("这张没画框，已跳过")
             stem = os.path.splitext(os.path.basename(p))[0]
             target = _unique_subdir(out_dir, stem) if mk_sub else out_dir
             if not mk_sub:
@@ -239,6 +236,100 @@ def unseal_images_batch(paths, password, out_dir, mk_sub=True,
         except Exception as ex:
             fail.append((p, str(ex)))
     return ok, fail
+
+
+# ───────────────────────────── 密码库 ─────────────────────────────
+# 常用的两三个密码存起来，下次下拉直接选，不用重输。
+#
+# 存的是 Windows DPAPI 密文（CRYPTPROTECT_UI_FORBIDDEN）：
+#   · 与「当前用户 + 本机」绑定 —— 拷到别的电脑、换个账户都解不开
+#   · 明文永不落盘，内存里用完即弃
+#   · 位置：%APPDATA%\ImgSeal\pwdb.json
+# 这不是加密保险箱，是「别再重输一遍」的便利措施。
+
+PWDB_VER = 1
+
+
+def pwdb_path():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    d = os.path.join(base, "ImgSeal")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return os.path.join(d, "pwdb.json")
+
+
+def _dpapi(data, encrypt):
+    """调 Windows DPAPI。只在本机当前用户下可逆。"""
+    import ctypes
+    from ctypes import wintypes
+
+    class _BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD),
+                    ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    buf = ctypes.create_string_buffer(data, max(len(data), 1))
+    src = _BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    dst = _BLOB()
+    crypt32 = ctypes.windll.crypt32
+    if encrypt:
+        ok = crypt32.CryptProtectData(ctypes.byref(src), None, None,
+                                      None, None, 0x1, ctypes.byref(dst))
+    else:
+        ok = crypt32.CryptUnprotectData(ctypes.byref(src), None, None,
+                                        None, None, 0x1, ctypes.byref(dst))
+    if not ok:
+        raise OSError("DPAPI 调用失败（系统不支持或数据已损坏）")
+    try:
+        return ctypes.string_at(dst.pbData, dst.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(dst.pbData)
+
+
+def pwdb_load():
+    """读密码库，返回 [{'name':..,'password':..}]。坏条目跳过。"""
+    p = pwdb_path()
+    if not os.path.exists(p):
+        return []
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            db = json.load(f)
+    except Exception:
+        return []
+    out = []
+    for it in db.get("items", []):
+        try:
+            raw = _dpapi(base64.b64decode(it["enc"]), False)
+            out.append({"name": it.get("name") or "未命名",
+                        "password": raw.decode("utf-8")})
+        except Exception:
+            continue                      # 换了机器/用户就解不开，静默跳过
+    return out
+
+
+def pwdb_write(items):
+    db = {"ver": PWDB_VER,
+          "items": [{"name": it["name"],
+                     "enc": base64.b64encode(
+                         _dpapi(it["password"].encode("utf-8"), True)
+                     ).decode("ascii")}
+                    for it in items]}
+    with open(pwdb_path(), "w", encoding="utf-8") as f:
+        json.dump(db, f, ensure_ascii=False, indent=2)
+
+
+def pwdb_save(name, password):
+    items = [it for it in pwdb_load() if it["name"] != name]
+    items.append({"name": name, "password": password})
+    pwdb_write(items)
+    return items
+
+
+def pwdb_delete(name):
+    items = [it for it in pwdb_load() if it["name"] != name]
+    pwdb_write(items)
+    return items
 
 
 def _load_payload(img_path, key_path=None):
@@ -316,6 +407,215 @@ def unseal_image(img_path, password, out_path=None, key_path=None):
 
 # ───────────────────────────── 界面 ─────────────────────────────
 
+class BatchDrawer(tk.Toplevel):
+    """批量封存的逐张框选窗口。
+
+    多选图片后弹出：一张一张翻，每张各画各的框（可多块，右键删）。
+    点「全部完成」把 [(path, boxes_abs), ...] 交给调用方；没画框的自动跳过。
+    """
+
+    def __init__(self, parent, paths):
+        super().__init__(parent)
+        self.title("批量封存 · 逐张画框")
+        self.geometry("1000x780")
+        self.configure(bg="#15161a")
+        self.transient(parent)
+        self.grab_set()
+
+        self.paths = list(paths)
+        self.boxes = [[] for _ in self.paths]      # 每张图各自的绝对像素框
+        self.idx = 0
+        self.img = None
+        self.scale = 1.0
+        self.ox = self.oy = 0
+        self._drag = None
+        self._preview = None
+        self.result = None                          # 完成时填 [(p, boxes), ...]
+
+        top = tk.Frame(self, bg="#15161a")
+        top.pack(fill="x", padx=12, pady=(10, 4))
+        self.lab = tk.Label(top, text="", bg="#15161a", fg="#e8e8ee",
+                            anchor="w", font=("Microsoft YaHei UI", 10))
+        self.lab.pack(side="left")
+        self.tally = tk.Label(top, text="", bg="#15161a", fg="#8fb3e8",
+                              anchor="e")
+        self.tally.pack(side="right")
+
+        self.canvas = tk.Canvas(self, bg="#0e0f12", highlightthickness=0,
+                                cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True, padx=12, pady=6)
+        self.canvas.bind("<Button-1>", self.on_down)
+        self.canvas.bind("<B1-Motion>", self.on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_up)
+        self.canvas.bind("<Button-3>", self.on_right)
+        self.canvas.bind("<Configure>", lambda e: self.redraw())
+
+        foot = tk.Frame(self, bg="#15161a")
+        foot.pack(fill="x", padx=12, pady=(0, 10))
+
+        tk.Button(foot, text="◀ 上一张", command=self.prev_img,
+                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
+                  padx=14, pady=6).pack(side="left")
+        tk.Button(foot, text="下一张 ▶", command=self.next_img,
+                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
+                  padx=14, pady=6).pack(side="left", padx=8)
+        tk.Button(foot, text="清空这张的框", command=self.clear_this,
+                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
+                  padx=12, pady=6).pack(side="left")
+
+        tk.Button(foot, text="全部完成", command=self.finish,
+                  bg="#3a5a8c", fg="#ffffff", relief="flat",
+                  padx=20, pady=6).pack(side="right")
+        tk.Button(foot, text="取消", command=self.cancel,
+                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
+                  padx=14, pady=6).pack(side="right", padx=8)
+
+        tk.Label(self, bg="#15161a", fg="#6c6c7a", anchor="w",
+                 text="每张图各画各的框（可多块）· 右键点框删掉 · "
+                      "没画框的图会被跳过").pack(fill="x", padx=12, pady=(0, 6))
+
+        self.after(80, self.redraw)
+        self.show(0)
+
+    # ── 翻页 ──
+    def show(self, i):
+        if not (0 <= i < len(self.paths)):
+            return
+        self.idx = i
+        try:
+            img = Image.open(self.paths[i])
+            img.load()
+            self.img = img
+        except Exception as ex:
+            self.img = None
+            messagebox.showerror(
+                APP_TITLE, "这张打不开：\n%s\n%s"
+                % (os.path.basename(self.paths[i]), ex), parent=self)
+        self.redraw()
+        self.update_labels()
+
+    def update_labels(self):
+        n = len(self.boxes[self.idx])
+        done = sum(1 for b in self.boxes if b)
+        self.lab.config(text="%d / %d   %s" % (
+            self.idx + 1, len(self.paths),
+            os.path.basename(self.paths[self.idx])))
+        self.tally.config(text="本张 %d 个框 ｜ 已画 %d / %d 张"
+                         % (n, done, len(self.paths)))
+
+    def next_img(self):
+        if self.idx + 1 < len(self.paths):
+            self.show(self.idx + 1)
+
+    def prev_img(self):
+        if self.idx > 0:
+            self.show(self.idx - 1)
+
+    def clear_this(self):
+        self.boxes[self.idx] = []
+        self.redraw()
+        self.update_labels()
+
+    # ── 缩放与坐标 ──
+    def redraw(self):
+        c = self.canvas
+        c.delete("all")
+        if self.img is None:
+            c.create_text(20, 20, anchor="nw", fill="#6c6c7a",
+                          text="这张图打不开 —— 按「下一张」跳过它")
+            return
+        cw, ch = c.winfo_width(), c.winfo_height()
+        if cw < 20 or ch < 20:
+            return
+        iw, ih = self.img.size
+        self.scale = min(cw / iw, ch / ih)
+        w, h = int(iw * self.scale), int(ih * self.scale)
+        self.ox = (cw - w) // 2
+        self.oy = (ch - h) // 2
+        self._preview = ImageTk.PhotoImage(
+            self.img.resize((w, h), Image.LANCZOS))
+        c.create_image(self.ox, self.oy, anchor="nw", image=self._preview)
+        for (x1, y1, x2, y2) in self.boxes[self.idx]:
+            c.create_rectangle(
+                self.ox + x1 * self.scale, self.oy + y1 * self.scale,
+                self.ox + x2 * self.scale, self.oy + y2 * self.scale,
+                outline="#ff6b6b", width=2)
+
+    def to_img(self, cx, cy):
+        if not self.scale:
+            return 0, 0
+        x = (cx - self.ox) / self.scale
+        y = (cy - self.oy) / self.scale
+        if self.img:
+            x = max(0, min(self.img.size[0], x))
+            y = max(0, min(self.img.size[1], y))
+        return int(x), int(y)
+
+    # ── 鼠标 ──
+    def on_down(self, e):
+        if self.img is None:
+            return
+        self._drag = self.to_img(e.x, e.y)
+
+    def on_drag(self, e):
+        if self.img is None or self._drag is None:
+            return
+        x0, y0 = self._drag
+        x1, y1 = self.to_img(e.x, e.y)
+        self.redraw()
+        self.canvas.create_rectangle(
+            self.ox + min(x0, x1) * self.scale,
+            self.oy + min(y0, y1) * self.scale,
+            self.ox + max(x0, x1) * self.scale,
+            self.oy + max(y0, y1) * self.scale,
+            outline="#ffd166", width=2, dash=(4, 3))
+
+    def on_up(self, e):
+        if self.img is None or self._drag is None:
+            return
+        x0, y0 = self._drag
+        x1, y1 = self.to_img(e.x, e.y)
+        self._drag = None
+        box = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        if box[2] - box[0] >= 6 and box[3] - box[1] >= 6:
+            self.boxes[self.idx].append(box)
+        self.redraw()
+        self.update_labels()
+
+    def on_right(self, e):
+        if self.img is None:
+            return
+        for i, (x1, y1, x2, y2) in enumerate(self.boxes[self.idx]):
+            sx1 = self.ox + x1 * self.scale
+            sy1 = self.oy + y1 * self.scale
+            sx2 = self.ox + x2 * self.scale
+            sy2 = self.oy + y2 * self.scale
+            if sx1 <= e.x <= sx2 and sy1 <= e.y <= sy2:
+                del self.boxes[self.idx][i]
+                self.redraw()
+                self.update_labels()
+                return
+
+    # ── 收尾 ──
+    def finish(self):
+        picked = [(p, b) for p, b in zip(self.paths, self.boxes) if b]
+        if not picked:
+            messagebox.showwarning(APP_TITLE, "一张都没画框，没法处理", parent=self)
+            return
+        skipped = len(self.paths) - len(picked)
+        if skipped and not messagebox.askyesno(
+                APP_TITLE,
+                "有 %d 张没画框，会被跳过。\n确定处理剩下 %d 张？"
+                % (skipped, len(picked)), parent=self):
+            return
+        self.result = picked
+        self.destroy()
+
+    def cancel(self):
+        self.result = None
+        self.destroy()
+
+
 class _Progress:
     """批量处理时的进度窗。只允许在主线程操作控件。"""
 
@@ -391,6 +691,7 @@ class App(_BaseTk):
         self.open_img = None
 
         self._build_ui()
+        self.refresh_pw_sels()     # 载入已保存的密码名（DPAPI 解密失败会被静默跳过）
 
     # ── 布局 ──
     def _build_ui(self):
@@ -471,6 +772,18 @@ class App(_BaseTk):
         foot = tk.Frame(root, bg="#15161a")
         foot.pack(fill="x", pady=(0, 8))
 
+        tk.Label(foot, text="已存", bg="#15161a",
+                 fg="#9a9aa8").pack(side="left")
+        self.pw_sel = ttk.Combobox(foot, width=10, state="readonly", values=[])
+        self.pw_sel.pack(side="left", padx=(4, 4), ipady=1)
+        self.pw_sel.bind("<<ComboboxSelected>>", self.on_pw_pick)
+        tk.Button(foot, text="存", command=self.on_pw_store,
+                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
+                  padx=7, pady=2).pack(side="left")
+        tk.Button(foot, text="删", command=self.on_pw_delete,
+                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
+                  padx=7, pady=2).pack(side="left", padx=(2, 12))
+
         tk.Label(foot, text="密码", bg="#15161a", fg="#9a9aa8").pack(side="left")
         self.pw1 = tk.Entry(foot, show="•", width=18, bg="#22232b",
                             fg="#e8e8ee", insertbackground="#e8e8ee",
@@ -514,6 +827,11 @@ class App(_BaseTk):
 
         foot = tk.Frame(root, bg="#15161a")
         foot.pack(fill="x", pady=6)
+        tk.Label(foot, text="已存", bg="#15161a", fg="#9a9aa8").pack(side="left")
+        self.open_pw_sel = ttk.Combobox(foot, width=12, state="readonly",
+                                        values=[])
+        self.open_pw_sel.pack(side="left", padx=(4, 10), ipady=1)
+        self.open_pw_sel.bind("<<ComboboxSelected>>", self.on_open_pw_pick)
         tk.Label(foot, text="密码", bg="#15161a", fg="#9a9aa8").pack(side="left")
         self.pw_open = tk.Entry(foot, show="•", width=24, bg="#22232b",
                                 fg="#e8e8ee", insertbackground="#e8e8ee",
@@ -578,6 +896,100 @@ class App(_BaseTk):
         self.redraw()
 
     # ── 导出位置 ──
+    # ── 密码库（下拉选择 / 保存 / 删除）──
+    def _pw_sels(self):
+        out = []
+        for attr in ("pw_sel", "open_pw_sel"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                out.append(w)
+        return out
+
+    def refresh_pw_sels(self):
+        try:
+            names = [it["name"] for it in pwdb_load()]
+        except Exception:
+            names = []
+        for sel in self._pw_sels():
+            cur = sel.get()
+            sel["values"] = names
+            if cur not in names:
+                sel.set("")
+
+    def _pw_lookup(self, name):
+        if not name:
+            return None
+        try:
+            for it in pwdb_load():
+                if it["name"] == name:
+                    return it["password"]
+        except Exception:
+            pass
+        return None
+
+    def on_pw_pick(self, event=None):
+        sel = event.widget if event is not None else getattr(self, "pw_sel", None)
+        pw = self._pw_lookup(sel.get() if sel is not None else "")
+        if pw is None:
+            return
+        self.pw1.delete(0, "end")
+        self.pw1.insert(0, pw)
+        self.pw2.delete(0, "end")
+        self.pw2.insert(0, pw)
+
+    def on_open_pw_pick(self, event=None):
+        sel = getattr(self, "open_pw_sel", None)
+        pw = self._pw_lookup(sel.get() if sel is not None else "")
+        if pw is None:
+            return
+        self.pw_open.delete(0, "end")
+        self.pw_open.insert(0, pw)
+
+    def on_pw_store(self):
+        pw = self.pw1.get()
+        if len(pw) < 6:
+            messagebox.showwarning(
+                APP_TITLE, "先在「密码」框里输好一个至少 6 位的密码，再点保存")
+            return
+        if self.pw2.get() and self.pw2.get() != pw:
+            messagebox.showwarning(APP_TITLE, "两次输入不一致，先改成一致再存")
+            return
+        name = simpledialog.askstring(
+            "保存密码", "给这个密码起个名字（比如「日常」「发布用」）：",
+            parent=self)
+        if not name:
+            return
+        name = name.strip()[:24]
+        if not name:
+            return
+        try:
+            pwdb_save(name, pw)
+        except Exception as ex:
+            messagebox.showerror(APP_TITLE, "保存失败：\n%s" % ex)
+            return
+        self.refresh_pw_sels()
+        sel = getattr(self, "pw_sel", None)
+        if sel is not None:
+            sel.set(name)
+        messagebox.showinfo(
+            APP_TITLE,
+            "已保存「%s」。\n\n下次直接从「已存」下拉里选，不用再输。" % name)
+
+    def on_pw_delete(self):
+        sel = getattr(self, "pw_sel", None)
+        name = sel.get() if sel is not None else ""
+        if not name:
+            messagebox.showinfo(APP_TITLE, "先在「已存」下拉里选中要删的那条")
+            return
+        if not messagebox.askyesno(APP_TITLE, "删除已保存的「%s」？" % name):
+            return
+        try:
+            pwdb_delete(name)
+        except Exception as ex:
+            messagebox.showerror(APP_TITLE, "删除失败：\n%s" % ex)
+            return
+        self.refresh_pw_sels()
+
     def pick_out_dir(self):
         d = filedialog.askdirectory(title="封存图导出到哪个文件夹？")
         if not d:
@@ -740,18 +1152,10 @@ class App(_BaseTk):
         _reveal(out)
 
     def do_batch_seal(self):
-        """批量封存：用当前这张图上画好的框，按比例套到选中的每一张。"""
-        if self.img is None:
-            messagebox.showwarning(
-                APP_TITLE, "先打开一张图、框好要遮的位置\n\n"
-                           "批量时会按相同比例套到每一张上")
-            return
-        if not self.boxes:
-            messagebox.showwarning(APP_TITLE, "先在图上框出要隐藏的区域")
-            return
+        """批量封存：多选图片 → 逐张各画各的框 → 统一密码一次性处理。"""
         p1, p2 = self.pw1.get(), self.pw2.get()
         if len(p1) < 6:
-            messagebox.showwarning(APP_TITLE, "密码至少 6 位")
+            messagebox.showwarning(APP_TITLE, "先在下面设好密码（至少 6 位）")
             return
         if p1 != p2:
             messagebox.showwarning(APP_TITLE, "两次输入不一致")
@@ -765,13 +1169,13 @@ class App(_BaseTk):
             return
         paths = list(paths)
 
-        W, H = self.img.size
-        rel = boxes_to_rel(self.boxes, W, H)
-        if not rel:
-            messagebox.showwarning(APP_TITLE, "当前框无效，重新框一次")
+        drawer = BatchDrawer(self, paths)
+        self.wait_window(drawer)
+        picked = drawer.result or []
+        if not picked:
             return
 
-        target = self.out_dir or os.path.dirname(paths[0])
+        target = self.out_dir or os.path.dirname(picked[0][0])
         try:
             os.makedirs(target, exist_ok=True)
         except Exception as ex:
@@ -785,13 +1189,13 @@ class App(_BaseTk):
         strength = int(self.strength.get())
         mk_sub = bool(self.mk_sub.get())
 
-        state = {"i": 0, "n": len(paths), "name": ""}
+        state = {"i": 0, "n": len(picked), "name": ""}
         box = {}
-        pg = _Progress(self, "准备中…", len(paths))
+        pg = _Progress(self, "准备中…", len(picked))
 
         def work():
             box["r"] = seal_images_batch(
-                paths, rel, p1, target, mk_sub=mk_sub,
+                picked, p1, target, mk_sub=mk_sub,
                 mode=mode, strength=strength,
                 on_progress=lambda i, n, nm: state.update(
                     {"i": i, "n": n, "name": nm}))
