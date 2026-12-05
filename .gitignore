@@ -1,0 +1,34 @@
+# ── Python ──
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+
+# ── 虚拟环境 ──
+.venv/
+venv/
+env/
+ENV/
+
+# ── 打包产物 ──
+build/
+dist/
+_dbg/
+*.spec
+
+# ── 工具的真实产物（含加密内容与密钥，绝不入库）──
+*.key
+*_sealed.png
+*_unlocked.png
+
+# ── 编辑器 ──
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ── 系统 ──
+Thumbs.db
+desktop.ini
+.DS_Store
