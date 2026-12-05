@@ -42,3 +42,6 @@ local.properties
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# PyInstaller
+ImgSeal.spec
