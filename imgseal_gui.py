@@ -32,6 +32,7 @@ import json
 import os
 import struct
 import sys
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -145,6 +146,101 @@ def seal_image(src_path, boxes, password, out_path=None,
         (r[2] - r[0]) * (r[3] - r[1]) for r in rects)
 
 
+# ── 批量 ────────────────────────────────────────────────────────
+def boxes_to_rel(boxes, W, H):
+    """绝对像素框 → 0-1 相对框。
+
+    批量套用时只有比例有意义：一批图尺寸往往不同，绝对坐标会错位。
+    """
+    out = []
+    for (ax, ay, bx, by) in boxes:
+        x1, x2 = sorted((ax / float(W), bx / float(W)))
+        y1, y2 = sorted((ay / float(H), by / float(H)))
+        x1, y1 = max(0.0, min(1.0, x1)), max(0.0, min(1.0, y1))
+        x2, y2 = max(0.0, min(1.0, x2)), max(0.0, min(1.0, y2))
+        if (x2 - x1) > 1e-4 and (y2 - y1) > 1e-4:
+            out.append((x1, y1, x2, y2))
+    return out
+
+
+def rel_to_boxes(rel, W, H):
+    """0-1 相对框 → 该尺寸下的像素框。"""
+    return [(x1 * W, y1 * H, x2 * W, y2 * H)
+            for (x1, y1, x2, y2) in rel]
+
+
+def _unique_subdir(parent, name):
+    """在 parent 下建 name 子目录，重名自动加 _1/_2，返回路径。"""
+    os.makedirs(parent, exist_ok=True)
+    safe = name.strip() or "image"
+    cand = os.path.join(parent, safe)
+    i = 1
+    while os.path.exists(cand):
+        cand = os.path.join(parent, f"{safe}_{i}")
+        i += 1
+    os.makedirs(cand, exist_ok=True)
+    return cand
+
+
+def seal_images_batch(paths, rel_boxes, password, out_dir, mk_sub=True,
+                      mode=MODE_MOSAIC, strength=14, on_progress=None):
+    """批量封存。同一组相对框按比例套到每张图上。
+
+    返回 (ok, fail)；ok 里每项是 (src, out, key, n_rect, px)。
+    单张失败不影响其余，失败项带原因进 fail。
+    """
+    ok, fail = [], []
+    total = len(paths)
+    for i, p in enumerate(paths, 1):
+        if on_progress:
+            on_progress(i, total, os.path.basename(p))
+        try:
+            with Image.open(p) as probe:
+                W, H = probe.size
+            boxes = rel_to_boxes(rel_boxes, W, H)
+            if not boxes:
+                raise ValueError("框在这张图上无效")
+            stem = os.path.splitext(os.path.basename(p))[0]
+            target = _unique_subdir(out_dir, stem) if mk_sub else out_dir
+            if not mk_sub:
+                os.makedirs(target, exist_ok=True)
+            out, kp, n, px = seal_image(
+                p, boxes, password,
+                out_path=os.path.join(target, stem + "_sealed.png"),
+                mode=mode, strength=strength)
+            ok.append((p, out, kp, n, px))
+        except Exception as ex:
+            fail.append((p, str(ex)))
+    return ok, fail
+
+
+def unseal_images_batch(paths, password, out_dir, mk_sub=True,
+                        on_progress=None):
+    """批量解锁。每张各自找密文：内嵌块 > 同名 .key。
+
+    返回 (ok, fail)；ok 里每项是 (src, out, 密文来自)。
+    """
+    ok, fail = [], []
+    total = len(paths)
+    for i, p in enumerate(paths, 1):
+        if on_progress:
+            on_progress(i, total, os.path.basename(p))
+        try:
+            stem = os.path.splitext(os.path.basename(p))[0]
+            if stem.endswith("_sealed"):
+                stem = stem[:-7]
+            target = _unique_subdir(out_dir, stem) if mk_sub else out_dir
+            if not mk_sub:
+                os.makedirs(target, exist_ok=True)
+            out, src = unseal_image(
+                p, password,
+                out_path=os.path.join(target, stem + "_unlocked.png"))
+            ok.append((p, out, src))
+        except Exception as ex:
+            fail.append((p, str(ex)))
+    return ok, fail
+
+
 def _load_payload(img_path, key_path=None):
     """找密文：显式指定的 .key > PNG 内嵌块 > 同名 .key。
 
@@ -220,6 +316,58 @@ def unseal_image(img_path, password, out_path=None, key_path=None):
 
 # ───────────────────────────── 界面 ─────────────────────────────
 
+class _Progress:
+    """批量处理时的进度窗。只允许在主线程操作控件。"""
+
+    def __init__(self, parent, title, total):
+        self.win = tk.Toplevel(parent)
+        self.win.title("处理中")
+        self.win.configure(bg="#15161a")
+        self.win.resizable(False, False)
+        self.win.transient(parent)
+        self.win.protocol("WM_DELETE_WINDOW", lambda: None)
+        try:
+            self.win.geometry(
+                "+%d+%d" % (parent.winfo_rootx() + 140,
+                            parent.winfo_rooty() + 160))
+            self.win.grab_set()
+        except Exception:
+            pass
+
+        self.lbl = tk.Label(self.win, text=title, bg="#15161a",
+                            fg="#c8c8d0", anchor="w", width=44)
+        self.lbl.pack(padx=16, pady=(14, 4))
+
+        self.bar = ttk.Progressbar(self.win, length=380,
+                                   maximum=max(1, total), mode="determinate")
+        self.bar.pack(padx=16, pady=(0, 6))
+
+        self.sub = tk.Label(self.win, text="", bg="#15161a",
+                            fg="#6c6c7a", anchor="w", width=44)
+        self.sub.pack(padx=16, pady=(0, 14))
+        self.win.update_idletasks()
+
+    def step(self, i, total, name):
+        try:
+            self.bar["maximum"] = max(1, total)
+            self.bar["value"] = i
+            self.lbl.config(text="正在处理  %d / %d" % (i, total))
+            self.sub.config(text=name)
+            self.win.update_idletasks()
+        except Exception:
+            pass
+
+    def close(self):
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
 class App(_BaseTk):
     def __init__(self):
         super().__init__()
@@ -265,6 +413,9 @@ class App(_BaseTk):
         tk.Button(bar, text="清空框", command=self.clear_boxes,
                   bg="#2a2b31", fg="#c8c8d0", relief="flat",
                   padx=12, pady=6).pack(side="left", padx=8)
+        tk.Button(bar, text="批量封存…", command=self.do_batch_seal,
+                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
+                  padx=12, pady=6).pack(side="right")
 
         tk.Label(bar, text="打码：", bg="#15161a", fg="#9a9aa8").pack(
             side="left", padx=(16, 2))
@@ -357,6 +508,9 @@ class App(_BaseTk):
         self.key_label = tk.Label(bar, text="未指定", bg="#15161a",
                                   fg="#6c6c7a")
         self.key_label.pack(side="left")
+        tk.Button(bar, text="批量解锁…", command=self.do_batch_unseal,
+                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
+                  padx=12, pady=6).pack(side="right")
 
         foot = tk.Frame(root, bg="#15161a")
         foot.pack(fill="x", pady=6)
@@ -585,6 +739,95 @@ class App(_BaseTk):
             f"· 微信/QQ → 图和 .key 都要以「文件」方式发")
         _reveal(out)
 
+    def do_batch_seal(self):
+        """批量封存：用当前这张图上画好的框，按比例套到选中的每一张。"""
+        if self.img is None:
+            messagebox.showwarning(
+                APP_TITLE, "先打开一张图、框好要遮的位置\n\n"
+                           "批量时会按相同比例套到每一张上")
+            return
+        if not self.boxes:
+            messagebox.showwarning(APP_TITLE, "先在图上框出要隐藏的区域")
+            return
+        p1, p2 = self.pw1.get(), self.pw2.get()
+        if len(p1) < 6:
+            messagebox.showwarning(APP_TITLE, "密码至少 6 位")
+            return
+        if p1 != p2:
+            messagebox.showwarning(APP_TITLE, "两次输入不一致")
+            return
+
+        paths = filedialog.askopenfilenames(
+            title="选出要批量封存的图片（可多选）",
+            filetypes=[("图片", "*.png *.jpg *.jpeg *.webp *.bmp"),
+                       ("所有文件", "*.*")])
+        if not paths:
+            return
+        paths = list(paths)
+
+        W, H = self.img.size
+        rel = boxes_to_rel(self.boxes, W, H)
+        if not rel:
+            messagebox.showwarning(APP_TITLE, "当前框无效，重新框一次")
+            return
+
+        target = self.out_dir or os.path.dirname(paths[0])
+        try:
+            os.makedirs(target, exist_ok=True)
+        except Exception as ex:
+            messagebox.showerror(APP_TITLE, "输出目录不可用：\n%s" % ex)
+            return
+
+        mode_map = {"马赛克": MODE_MOSAIC,
+                    "高斯模糊": MODE_BLUR,
+                    "纯色块": MODE_SOLID}
+        mode = mode_map[self.mode.get()]
+        strength = int(self.strength.get())
+        mk_sub = bool(self.mk_sub.get())
+
+        state = {"i": 0, "n": len(paths), "name": ""}
+        box = {}
+        pg = _Progress(self, "准备中…", len(paths))
+
+        def work():
+            box["r"] = seal_images_batch(
+                paths, rel, p1, target, mk_sub=mk_sub,
+                mode=mode, strength=strength,
+                on_progress=lambda i, n, nm: state.update(
+                    {"i": i, "n": n, "name": nm}))
+
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+
+        def poll():
+            pg.step(state["i"], state["n"], state["name"])
+            if th.is_alive():
+                self.after(150, poll)
+                return
+            pg.close()
+            ok, fail = box.get("r", ([], []))
+            self.pw1.delete(0, "end")
+            self.pw2.delete(0, "end")
+            msg = "批量封存完成\n\n成功 %d 张" % len(ok)
+            if fail:
+                msg += "，失败 %d 张" % len(fail)
+            msg += "\n\n输出到：\n%s" % target
+            if mk_sub:
+                msg += "\n（每张一个子文件夹）"
+            else:
+                msg += "\n（全部平铺在这个目录）"
+            if fail:
+                msg += "\n\n失败原因："
+                for p, why in fail[:8]:
+                    msg += "\n· %s：%s" % (os.path.basename(p), why)
+                if len(fail) > 8:
+                    msg += "\n…还有 %d 张" % (len(fail) - 8)
+            messagebox.showinfo(APP_TITLE, msg)
+            if ok:
+                _reveal(ok[0][1])
+
+        self.after(150, poll)
+
     # ── 解锁页 ──
     def pick_sealed(self):
         p = filedialog.askopenfilename(
@@ -651,6 +894,67 @@ class App(_BaseTk):
                             f"解锁成功，文件在这里：\n\n{out}\n\n"
                             f"密文来自{src}")
         _reveal(out)
+
+    def do_batch_unseal(self):
+        """批量解锁：每张各自找密文（内嵌块优先，其次同名 .key）。"""
+        pw = self.pw_open.get()
+        if not pw:
+            messagebox.showwarning(APP_TITLE, "先输密码")
+            return
+
+        paths = filedialog.askopenfilenames(
+            title="选出要批量解锁的封存图（可多选）",
+            filetypes=[("图片", "*.png *.jpg *.jpeg *.webp"),
+                       ("所有文件", "*.*")])
+        if not paths:
+            return
+        paths = list(paths)
+
+        target = filedialog.askdirectory(
+            title="批量解锁的结果放到哪个文件夹？")
+        if not target:
+            return
+        try:
+            os.makedirs(target, exist_ok=True)
+        except Exception as ex:
+            messagebox.showerror(APP_TITLE, "输出目录不可用：\n%s" % ex)
+            return
+
+        state = {"i": 0, "n": len(paths), "name": ""}
+        box = {}
+        pg = _Progress(self, "准备中…", len(paths))
+
+        def work():
+            box["r"] = unseal_images_batch(
+                paths, pw, target, mk_sub=True,
+                on_progress=lambda i, n, nm: state.update(
+                    {"i": i, "n": n, "name": nm}))
+
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+
+        def poll():
+            pg.step(state["i"], state["n"], state["name"])
+            if th.is_alive():
+                self.after(150, poll)
+                return
+            pg.close()
+            ok, fail = box.get("r", ([], []))
+            msg = "批量解锁完成\n\n成功 %d 张" % len(ok)
+            if fail:
+                msg += "，失败 %d 张" % len(fail)
+            msg += "\n\n输出到：\n%s\n（每张一个子文件夹）" % target
+            if fail:
+                msg += "\n\n失败原因："
+                for p, why in fail[:8]:
+                    msg += "\n· %s：%s" % (os.path.basename(p), why)
+                if len(fail) > 8:
+                    msg += "\n…还有 %d 张" % (len(fail) - 8)
+            messagebox.showinfo(APP_TITLE, msg)
+            if ok:
+                _reveal(ok[0][1])
+
+        self.after(150, poll)
 
     # ── 拖放 ──
     def _auto_find_key(self, img_path):
