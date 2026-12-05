@@ -81,7 +81,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: android
-          path: android/out/*.apk
+          path: android/out/imgseal_*.apk
           retention-days: 7
 
   release:
