@@ -250,14 +250,61 @@ def unseal_images_batch(paths, password, out_dir, mk_sub=True,
 PWDB_VER = 1
 
 
-def pwdb_path():
-    base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    d = os.path.join(base, "ImgSeal")
+def _config_dirs():
+    """配置文件候选目录，按优先级排。
+
+    第一位是 exe / 脚本同目录 —— 便携写法，也是安全软件最不敏感的位置
+    （用户自己解压出来的文件夹，360/火绒之类通常不拦）。
+    """
+    cands = []
     try:
-        os.makedirs(d, exist_ok=True)
+        if getattr(sys, "frozen", False):
+            base = os.path.dirname(sys.executable)
+        else:
+            base = os.path.dirname(os.path.abspath(__file__))
+        cands.append(os.path.join(base, "ImgSeal_data"))
     except Exception:
         pass
-    return os.path.join(d, "pwdb.json")
+    for env in ("LOCALAPPDATA", "APPDATA"):
+        v = os.environ.get(env)
+        if v:
+            cands.append(os.path.join(v, "ImgSeal"))
+    cands.append(os.path.join(os.path.expanduser("~"), "ImgSeal"))
+    return cands
+
+
+def _writable(d):
+    """真写一个字节试试。
+
+    不能只看 os.access 或 ACL —— 安全软件的拦截在系统层之上，
+    目录权限看起来完全正常，写入照样 Permission denied。
+    """
+    try:
+        os.makedirs(d, exist_ok=True)
+        probe = os.path.join(d, ".wprobe")
+        with open(probe, "wb") as f:
+            f.write(b"x")
+        os.remove(probe)
+        return True
+    except Exception:
+        return False
+
+
+_PWDB_PATH = None
+
+
+def pwdb_path():
+    """挑第一个真的能写的目录。全都不行就把第一个位置返回出去，让上层报错。"""
+    global _PWDB_PATH
+    if _PWDB_PATH:
+        return _PWDB_PATH
+    dirs = _config_dirs()
+    for d in dirs:
+        if _writable(d):
+            _PWDB_PATH = os.path.join(d, "pwdb.json")
+            return _PWDB_PATH
+    _PWDB_PATH = os.path.join(dirs[0], "pwdb.json")
+    return _PWDB_PATH
 
 
 def _dpapi(data, encrypt):
@@ -315,8 +362,14 @@ def pwdb_write(items):
                          _dpapi(it["password"].encode("utf-8"), True)
                      ).decode("ascii")}
                     for it in items]}
-    with open(pwdb_path(), "w", encoding="utf-8") as f:
-        json.dump(db, f, ensure_ascii=False, indent=2)
+    p = pwdb_path()
+    try:
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(db, f, ensure_ascii=False, indent=2)
+    except PermissionError as ex:
+        raise PermissionError(
+            "写不进去：%s\n（多半是安全软件的主动防御拦的，把 ImgSeal.exe 加进信任区）" % p
+        ) from ex
 
 
 def pwdb_save(name, password):
@@ -965,7 +1018,11 @@ class App(_BaseTk):
         try:
             pwdb_save(name, pw)
         except Exception as ex:
-            messagebox.showerror(APP_TITLE, "保存失败：\n%s" % ex)
+            messagebox.showerror(
+                APP_TITLE,
+                "保存失败：\n%s\n\n尝试的位置：\n%s\n\n"
+                "如果装了 360 / 火绒这类安全软件，把 ImgSeal.exe 加进信任区后重试。"
+                % (ex, pwdb_path()))
             return
         self.refresh_pw_sels()
         sel = getattr(self, "pw_sel", None)

@@ -45,3 +45,6 @@ desktop.ini
 
 # PyInstaller
 ImgSeal.spec
+
+# 运行时生成的配置（含 DPAPI 密码密文，绝不入库）
+ImgSeal_data/
