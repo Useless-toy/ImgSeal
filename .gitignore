@@ -22,6 +22,16 @@ _dbg/
 *_sealed.png
 *_unlocked.png
 
+# ── Android 构建产物 ──
+android/out/
+android/classes/
+android/dex/
+android/*.jks
+android/*.keystore
+android/*.apk
+android/*.idsig
+local.properties
+
 # ── 编辑器 ──
 .vscode/
 .idea/

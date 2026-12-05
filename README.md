@@ -45,6 +45,16 @@ python imgseal_gui.py
 
 需要 Python 3.9+。
 
+### 用 Android 版
+
+1. 下载 Release 里的 `ImgSeal-vX.Y-android.apk`
+2. 装到手机上（Android 10 / API 29 及以上）
+
+> **国产系统会拦「未知来源」安装**（一加/OPPO 的 ColorOS、小米的 MIUI、vivo 的 OriginOS 都有各自的联网校验）。装不上时：
+>
+> - 关掉 **设置 → 密码与安全 → 系统安全 → 外部来源应用安装 → 联网安装校验**
+> - 或者用 ADB：`adb push xxx.apk /data/local/tmp/` 再 `adb shell pm install -r -t /data/local/tmp/xxx.apk`
+
 ---
 
 ## 用法
@@ -91,6 +101,32 @@ photo_sealed.key     密钥文件 —— 收图人解锁要用
 | 微信、QQ、微博等**会二次压缩**的平台 | 图片和 `.key` **都要发**，且都要选「以文件方式」发送 |
 
 原因：PNG 私有块（`imgseal` chunk）在图片被重新编码时会丢失。`.key` 文件是这种场合的兜底 —— 只要两个文件有一个在，都能解锁。
+
+---
+
+## Android 版
+
+手机端目前只做**解锁**（加密在电脑上做）。
+
+流程：
+
+```
+选图  →  自动读图里的密文  →  输密码  →  解锁  →  存相册
+```
+
+**「自动找 key」在 Android 上的实际行为**：优先用 PNG 内嵌的密文 —— 只要图片是以**原文件**方式传过来的（网盘、微信「发文件」、邮件附件、数据线），密文就在图里，什么都不用找。
+
+如果图片被平台压缩过（微信直接发图、微博发图），内嵌块会丢，此时点「**选 .KEY**」手动指定 key 文件。
+
+> 为什么不能像桌面版那样自动扫同目录？Android 的分区存储不允许一个应用凭一张图片的 URI 去读取同目录下的其他文件。这是系统限制，绕不过去。
+
+### 数据是否互通
+
+桌面版封存 → 手机解锁，**逐像素一致**（已在真机上验证：800×1200 测试图，`diff_bbox = None`）。
+
+两边用的是同一套格式：AES-256-GCM + PBKDF2-HMAC-SHA256 200,000 轮 + `imgseal` tEXt 块。
+
+一个实现细节：Java 的 `PBEKeySpec` 按 PKCS#5 把每个字符截成低 8 位，和 Python 的 `password.encode("utf-8")` 对不上 —— 所以 Android 端是手写 HMAC-SHA256 迭代做 PBKDF2 的。**中文密码只有这样才能跨平台解开。**
 
 ---
 
@@ -160,6 +196,27 @@ pyinstaller --noconfirm --onedir --windowed --name ImgSeal \
 
 `--collect-all tkinterdnd2` 不能省 —— 拖拽功能依赖它自带的原生 `tkdnd` 库，不加这个参数运行时找不到。
 
+### 构建 Android 版
+
+Android 端**不用 Gradle**，走手工链：`javac → d8 → aapt2 → aapt → zipalign → apksigner`。这样只需要 JDK 和 Android SDK 的 build-tools，不需要整台机器装 Gradle。
+
+```powershell
+set ANDROID_SDK_ROOT=C:\Android\sdk
+set JAVA_HOME=C:\Java\jdk-17
+cd android
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+产物在 `android/out/imgseal_v*.apk`。
+
+**需要**：`build-tools;35.0.0` 和 `platforms;android-29`。
+
+**签名**：
+- 设了 `IMGSEAL_KS` / `IMGSEAL_KS_ALIAS` / `IMGSEAL_KS_PASS` 三个环境变量 → 用你自己的 keystore 签
+- 没设 → 首次构建自动生成 `android/debug.jks`（自签名，仅供本地安装测试）
+
+> `debug.jks` 已在 `.gitignore` 里。**永远不要把 keystore 提交到仓库。**
+
 ### 依赖
 
 | 包 | 用途 |
@@ -177,6 +234,8 @@ pyinstaller --noconfirm --onedir --windowed --name ImgSeal \
 - 一次只能处理一张图
 - 没有历史记录 / 批量模式
 - 密码无法找回 —— 忘了就真解不开（这也是它该有的样子）
+- **Android 版目前只能解锁，不能封存**（手机上的框选交互没做）
+- Android 上内嵌块丢失时必须手动选 `.key`，无法自动扫同目录（系统分区存储限制）
 
 ---
 

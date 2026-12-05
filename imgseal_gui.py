@@ -315,7 +315,7 @@ class App(_BaseTk):
         # 拖拽：从资源管理器把图片拖进来直接载入
         if DND_OK:
             self.canvas.drop_target_register(DND_FILES)
-            self.canvas.dnd_bind("<<Drop>>", self.on_drop)
+            self.canvas.dnd_bind("<<Drop>>", lambda e: self.on_drop(e, "seal"))
 
         foot = tk.Frame(root, bg="#15161a")
         foot.pack(fill="x", pady=(0, 8))
@@ -382,9 +382,14 @@ class App(_BaseTk):
 
         self.open_hint = tk.Label(
             root, bg="#15161a", fg="#6c6c7a", anchor="w", justify="left",
-            text="选封存图 → 输密码 → 解锁。图片被压过、内嵌块丢了也没关系，"
-                 "同目录的 .key 会自动接上。")
+            text="把封存图拖进来（连同 .key 一起拖也行），输密码 → 解锁。\n"
+                 "图片被压过、内嵌块丢了也没关系：同目录的 .key 会自动接上。")
         self.open_hint.pack(fill="x", pady=(0, 6))
+
+        if DND_OK:
+            for w in (self.open_canvas, self.open_hint):
+                w.drop_target_register(DND_FILES)
+                w.dnd_bind("<<Drop>>", lambda e: self.on_drop(e, "unseal"))
 
     # ── 坐标换算 ──
     def _fit(self, im, canvas):
@@ -648,8 +653,32 @@ class App(_BaseTk):
         _reveal(out)
 
     # ── 拖放 ──
-    def on_drop(self, event):
+    def _auto_find_key(self, img_path):
+        """给一张封存图找配套的 .key。
+
+        三种命名都要认：xxx_sealed.key（本程序的默认）、xxx.key、
+        以及同目录下唯一的那一个 .key（用户手动改名后的情况）。
+        找不到就返回 None，交给内嵌块 —— 密文在 PNG 里也能解。
+        """
+        base = os.path.splitext(img_path)[0]
+        for cand in (base + ".key", base + "_sealed.key"):
+            if os.path.isfile(cand):
+                return cand
+        try:
+            d = os.path.dirname(img_path) or "."
+            keys = [os.path.join(d, n) for n in os.listdir(d)
+                    if n.lower().endswith(".key")]
+            if len(keys) == 1:
+                return keys[0]
+        except Exception:
+            pass
+        return None
+
+    def on_drop(self, event, mode="seal"):
         """资源管理器拖进来的文件。
+
+        mode="seal"   只认图片，载入封存页
+        mode="unseal" 图片载入解锁页；.key 直接挂上；两样一起拖也行
 
         event.data 是 Tcl 列表：单个文件是裸路径，带空格/中文的会被 {} 包住，
         多个文件之间用空格分开 —— 必须用 splitlist 拆，不能直接 strip。
@@ -660,21 +689,64 @@ class App(_BaseTk):
             items = [event.data]
 
         exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+        keep = exts | {".key"}
+        paths = []
         for p in items:
             p = str(p).strip("{}").strip('"')
-            if os.path.isdir(p):               # 拖了整个文件夹 → 找里面第一张
+            if os.path.isdir(p):               # 拖了整个文件夹 → 收里面的图与 key
                 try:
                     for n in sorted(os.listdir(p)):
-                        if os.path.splitext(n)[1].lower() in exts:
-                            p = os.path.join(p, n)
-                            break
+                        q = os.path.join(p, n)
+                        if os.path.isfile(q) and os.path.splitext(n)[1].lower() in keep:
+                            paths.append(q)
                 except Exception:
                     continue
-            if os.path.isfile(p) and os.path.splitext(p)[1].lower() in exts:
-                self.load_image(p)
-                return
-        messagebox.showwarning(
-            APP_TITLE, "拖进来的不是图片\n\n支持 png / jpg / jpeg / webp / bmp")
+            elif os.path.isfile(p):
+                paths.append(p)
+
+        if not paths:
+            messagebox.showwarning(
+                APP_TITLE, "拖进来的不是文件\n\n支持 png / jpg / jpeg / webp / bmp，"
+                           "解锁页也可以拖 .key")
+            return
+
+        if mode == "seal":
+            for p in paths:
+                if os.path.splitext(p)[1].lower() in exts:
+                    self.load_image(p)
+                    return
+            messagebox.showwarning(
+                APP_TITLE, "拖进来的不是图片\n\n支持 png / jpg / jpeg / webp / bmp")
+            return
+
+        got_img = got_key = False
+        for p in paths:
+            ext = os.path.splitext(p)[1].lower()
+            if ext == ".key":
+                self.open_key = p
+                self.key_label.config(text=os.path.basename(p), fg="#8fb3e8")
+                got_key = True
+            elif ext in exts:
+                try:
+                    self.open_img = Image.open(p).convert("RGB")
+                except Exception as ex:
+                    messagebox.showerror(APP_TITLE, f"打不开这张图：\n{ex}")
+                    continue
+                self.open_path = p
+                got_img = True
+                auto = self._auto_find_key(p)
+                if auto:
+                    self.open_key = auto
+                    self.key_label.config(
+                        text=os.path.basename(auto) + "（自动找到）", fg="#8fb3e8")
+                elif self.open_key is None:
+                    self.key_label.config(text="未指定", fg="#6c6c7a")
+
+        if got_img:
+            self._redraw_open()
+        elif not got_key:
+            messagebox.showwarning(
+                APP_TITLE, "拖进来的不认识\n\n请拖封存图（png/jpg/webp）或 .key 文件")
 
 
 def _reveal(path):
