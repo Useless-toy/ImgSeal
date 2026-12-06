@@ -67,6 +67,14 @@ class RegionView extends View {
         invalidate();
     }
 
+    /** 换图后把这张图自己那组框装回去（批量加密逐张切换时用）。 */
+    void restoreBoxes(List<Rect> list) {
+        boxes.clear();
+        if (list != null) boxes.addAll(list);
+        drawing = null;
+        invalidate();
+    }
+
     /* ---------- 布局 ---------- */
 
     private void layoutImage() {

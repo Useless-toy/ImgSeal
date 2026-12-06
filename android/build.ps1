@@ -107,7 +107,7 @@ $alias = $env:IMGSEAL_KS_ALIAS
 $ksPass = $env:IMGSEAL_KS_PASS
 
 if (-not ($ks -and $alias -and $ksPass)) {
-    $ks    = Join-Path $proj 'debug.jks'
+    $ks    = Join-Path $proj 'imgseal-debug.jks'
     $alias = 'imgseal'
     $ksPass = 'android'
     if (-not (Test-Path $ks)) {

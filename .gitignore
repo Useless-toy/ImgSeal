@@ -27,6 +27,7 @@ android/out/
 android/classes/
 android/dex/
 android/*.jks
+!android/imgseal-debug.jks
 android/*.keystore
 android/*.apk
 android/*.idsig
