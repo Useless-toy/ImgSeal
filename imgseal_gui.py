@@ -396,6 +396,12 @@ def _load_payload(img_path, key_path=None):
             return f.read(), "指定的 " + os.path.basename(key_path)
 
     im = Image.open(img_path)
+    try:
+        # Pillow 只把第一个 IDAT 之前的 tEXt 收进 info；写在 IDAT 之后的
+        # （例如安卓端早期版本产出的图）要 load() 之后才补上。
+        im.load()
+    except Exception:
+        pass
     blob = im.info.get(CHUNK_KEY)
     if blob:
         try:
