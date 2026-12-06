@@ -76,7 +76,13 @@ jobs:
         run: |
           $sdk = $env:ANDROID_SDK_ROOT
           if (-not $sdk) { $sdk = $env:ANDROID_HOME }
-          ./android/build.ps1 -Sdk $sdk -Jdk $env:JAVA_HOME
+          # 版本号从 tag 推出来：v1.7 -> 1.7 / code 17
+          $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          if (-not $ver) { $ver = '0.0.0' }
+          $code = [int]($ver -replace '\.', '')
+          Write-Host "APK version = $ver (code $code)"
+          ./android/build.ps1 -Sdk $sdk -Jdk $env:JAVA_HOME `
+            -VerName $ver -VerCode $code -ApkName "imgseal_v$ver.apk"
 
       - uses: actions/upload-artifact@v4
         with:
