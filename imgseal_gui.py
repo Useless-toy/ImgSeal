@@ -34,7 +34,7 @@ import struct
 import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 
 try:
     from PIL import Image, ImageDraw, ImageFilter, ImageTk
@@ -45,6 +45,10 @@ try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 except ImportError:
     sys.exit("缺 cryptography：pip install cryptography")
+
+import theme as th                      # 玻璃拟态主题（可自定义）
+from ui_glass import Segmented, GlassButton  # 自绘圆角控件
+
 
 
 # 拖放支持：tkinterdnd2 自带原生 tkdnd。缺了不影响手点选图，只是不能拖。
@@ -736,7 +740,18 @@ class App(_BaseTk):
         self.title(APP_TITLE)
         self.geometry("1080x760")
         self.minsize(820, 600)
-        self.configure(bg="#15161a")
+        self.theme = th.load()
+        self.configure(bg=self.theme["bg_colors"][0])
+
+        # 窗口级背景（渐变 + 光斑 + 颗粒）。Tk 没有控件级透明，玻璃感靠
+        # 「预渲染背景图 + 面板混色近似」实现。
+        self._bgph = None
+        self._bw = self._bh = 0
+        self._bg_timer = None
+        self.bg_label = tk.Label(self, bd=0, highlightthickness=0)
+        self.bg_label.place(x=0, y=0, relwidth=1, relheight=1)
+        self.bg_label.lower()
+        self.bind("<Configure>", self._on_resize_bg)
 
         self.img = None            # 原图 PIL
         self.photo = None          # 缩放后 PhotoImage
@@ -754,6 +769,8 @@ class App(_BaseTk):
 
         self._build_ui()
         self.refresh_pw_sels()     # 载入已保存的密码名（DPAPI 解密失败会被静默跳过）
+        self.after(80, self.apply_theme)
+        self.after(120, self._paint_bg)
 
     # ── 布局 ──
     def _build_ui(self):
@@ -775,6 +792,12 @@ class App(_BaseTk):
         self.btn_vid.pack(side="left", padx=6)
         self.btn_img.configure(command=self.switch_kind)
         self.btn_vid.configure(command=self.switch_kind)
+
+        self.btn_theme = tk.Button(
+            top, text="外观…", command=self.open_theme_dialog, bg="#22232b",
+            fg="#c8c8d0", activebackground="#2b3a55", activeforeground="#ffffff",
+            relief="flat", bd=0, padx=12, pady=5, cursor="hand2")
+        self.btn_theme.pack(side="right")
 
         self.body = tk.Frame(self, bg="#15161a")
         self.body.pack(fill="both", expand=True)
@@ -803,6 +826,224 @@ class App(_BaseTk):
                 self.vid_frame = VideoPanel(self.body, self)
             self.vid_frame.pack(fill="both", expand=True)
             self.refresh_pw_sels()
+
+    # ── 主题 / 外观 ──
+    def _on_resize_bg(self, e=None):
+        if e is not None and e.widget is not self:
+            return
+        if self._bg_timer:
+            try:
+                self.after_cancel(self._bg_timer)
+            except Exception:
+                pass
+        self._bg_timer = self.after(160, self._paint_bg)
+
+    def _paint_bg(self):
+        self._bg_timer = None
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 50 or h < 50:
+            return
+        if abs(w - self._bw) < 6 and abs(h - self._bh) < 6:
+            return
+        self._bw, self._bh = w, h
+        try:
+            im = th.render_background(w, h, self.theme)
+        except Exception:
+            return
+        self._bgph = ImageTk.PhotoImage(im)
+        self.bg_label.configure(image=self._bgph)
+        self.bg_label.lower()
+
+    def apply_theme(self):
+        t, d = self.theme, th.derive(self.theme)
+        MAP = {
+            "#15161a": d["panel"], "#0e0f12": th.mix(d["bg"], "#000000", 0.35),
+            "#22232b": d["field"], "#2a2b31": d["panel2"],
+            "#2b3a55": d["accent"], "#1d1d25": d["panel"], "#1e1e26": d["panel"],
+            "#141418": t["bg_colors"][0], "#24242e": d["field"], "#30303c": d["panel2"],
+            "#e8e8ee": d["text"], "#e9e9ef": d["text"], "#c8c8d0": d["text"],
+            "#9a9aa8": d["muted"], "#8fb3e8": d["muted"], "#85859a": d["muted"],
+        }
+
+        def rec(w):
+            for o in list(w.winfo_children()):
+                for opt in ("bg", "fg", "activebackground", "activeforeground",
+                            "selectcolor", "troughcolor", "highlightbackground"):
+                    try:
+                        v = o.cget(opt)
+                    except Exception:
+                        continue
+                    if isinstance(v, str) and v.lower() in MAP:
+                        try:
+                            o.configure(**{opt: MAP[v.lower()]})
+                        except Exception:
+                            pass
+                rec(o)
+
+        rec(self)
+        try:
+            self.btn_img.configure(bg=d["accent"], fg=d["on_accent"],
+                                   selectcolor=d["accent"],
+                                   activebackground=d["accent"])
+        except Exception:
+            pass
+        st = ttk.Style(self)
+        try:
+            st.theme_use("clam")
+        except Exception:
+            pass
+        st.configure("TNotebook", background=d["panel"], borderwidth=0)
+        st.configure("TNotebook.Tab", background=d["field"], foreground=t["text"],
+                     padding=(18, 6), borderwidth=0)
+        st.map("TNotebook.Tab",
+               background=[("selected", d["panel2"])],
+               foreground=[("selected", t["text"])])
+        st.configure("TCombobox", fieldbackground=d["field"], background=d["field"],
+                     foreground=t["text"], arrowcolor=t["muted"])
+
+    def open_theme_dialog(self):
+        t = th.load()
+        t["bg_colors"] = list(t.get("bg_colors") or ["#060a13", "#0b1322", "#16233a"])
+        win = tk.Toplevel(self)
+        win.title("外观设置 · 玻璃拟态")
+        win.configure(bg=t["bg_colors"][1])
+        win.transient(self)
+        win.grab_set()
+        w, h = 470, 640
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        x, y = max(0, (sw - w) // 2), max(0, (sh - h) // 2 - 30)
+        win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        BG, FG, MUT = t["bg_colors"][1], t["text"], t["muted"]
+
+        def head(y, txt):
+            tk.Label(win, text=txt, bg=BG, fg=MUT,
+                     font=("Microsoft YaHei UI", 9)).place(x=18, y=y)
+
+        def cb_color(x, y, get, set_, w=46, h=26):
+            b = tk.Button(win, bg=get(), relief="flat", bd=0,
+                          highlightthickness=1, highlightbackground="#33517a",
+                          width=4, command=lambda: choose(x, y))
+            b.place(x=x, y=y, width=w, height=h)
+            return b
+
+        def choose(x, y):
+            pass
+
+        # 背景模式
+        head(16, "背景")
+        mode_lb = {"渐变": "gradient", "纯色": "solid", "图片": "image"}
+        rev = {v: k for k, v in mode_lb.items()}
+        var_mode = tk.StringVar(value=rev.get(t.get("bg_mode", "gradient"), "渐变"))
+        om = tk.OptionMenu(win, var_mode, *mode_lb.keys())
+        om.configure(bg="#22232b", fg=FG, activebackground="#2b3a55",
+                     activeforeground="#ffffff", relief="flat", bd=0,
+                     highlightthickness=0, width=8, anchor="w",
+                     font=("Microsoft YaHei UI", 9))
+        om["menu"].configure(bg="#16233a", fg=FG, activebackground="#2b3a55",
+                             activeforeground="#ffffff", relief="flat", bd=0)
+        om.place(x=90, y=10)
+
+        # 三个背景色 + 主色 + 文字 + 次要
+        sw = []
+        def make_swatch(key, idx, x, y, label):
+            def on_click():
+                cur = t["bg_colors"][idx] if idx is not None else t.get(key, "#ffffff")
+                c = colorchooser.askcolor(initialcolor=cur, parent=win)[1]
+                if not c:
+                    return
+                if idx is not None:
+                    t["bg_colors"][idx] = c
+                else:
+                    t[key] = c
+                b.configure(bg=c)
+                if key == "accent" or idx is not None:
+                    win.configure(bg=t["bg_colors"][1])
+            b = tk.Button(win, bg=(t["bg_colors"][idx] if idx is not None else t.get(key)),
+                          relief="flat", bd=0, highlightthickness=1,
+                          highlightbackground="#33517a", command=on_click)
+            b.place(x=x, y=y, width=52, height=26)
+            tk.Label(win, text=label, bg=BG, fg=MUT,
+                     font=("Microsoft YaHei UI", 8)).place(x=x, y=y + 28)
+            sw.append(b)
+
+        head(48, "配色")
+        make_swatch("bg_colors", 0, 18, 70, "深底")
+        make_swatch("bg_colors", 1, 78, 70, "夜")
+        make_swatch("bg_colors", 2, 138, 70, "钢")
+        make_swatch("accent", None, 198, 70, "强调")
+        make_swatch("text", None, 258, 70, "文字")
+        make_swatch("muted", None, 318, 70, "次要")
+
+        # 背景图
+        head(118, "背景图")
+        img_lb = tk.Label(win, text=(t.get("bg_image") or "（未选择）"), bg=BG,
+                          fg=MUT, anchor="w", font=("Microsoft YaHei UI", 8))
+        img_lb.place(x=90, y=118, width=250)
+
+        def pick_img():
+            p = filedialog.askopenfilename(
+                parent=win, title="选背景图",
+                filetypes=[("图片", "*.jpg *.jpeg *.png *.webp *.bmp"), ("全部", "*.*")])
+            if p:
+                t["bg_image"] = p
+                t["bg_mode"] = "image"
+                var_mode.set("图片")
+                img_lb.configure(text=p)
+
+        tk.Button(win, text="选择…", command=pick_img, bg="#22232b", fg=FG,
+                  relief="flat", padx=8, pady=2).place(x=350, y=114)
+
+        # 滑块
+        def slider(y, label, key, lo, hi, res, fmt):
+            head(y, label)
+            v = tk.DoubleVar(value=float(t.get(key, lo)))
+            sc = tk.Scale(win, from_=lo, to=hi, resolution=res, orient="horizontal",
+                          variable=v, bg=BG, fg=MUT, troughcolor="#16233a",
+                          highlightthickness=0, bd=0, showvalue=True,
+                          length=270, sliderrelief="flat")
+            sc.place(x=100, y=y + 10)
+            v.trace_add("write", lambda *a: t.__setitem__(key, round(float(v.get()), 3)))
+            return v
+
+        slider(150, "玻璃透明", "glass_alpha", 0.02, 0.16, 0.01, "")
+        slider(212, "模糊半径", "blur", 0, 80, 1, "")
+        slider(274, "颗粒", "grain", 0.0, 0.08, 0.005, "")
+
+        # 预览
+        head(330, "预览")
+        prev = tk.Label(win, bg="#060a13", bd=0)
+        prev.place(x=18, y=352, width=434, height=170)
+
+        def refresh_prev():
+            try:
+                im = th.render_background(434, 170, t)
+                ph = ImageTk.PhotoImage(im)
+                prev.configure(image=ph)
+                prev.image = ph
+            except Exception:
+                pass
+
+        refresh_prev()
+        win.after(200, refresh_prev)
+
+        def apply_all():
+            t["bg_mode"] = mode_lb.get(var_mode.get(), "gradient")
+            try:
+                th.save(t)
+            except Exception as e:
+                messagebox.showerror("保存失败", str(e), parent=win)
+                return
+            self.theme = t
+            self.configure(bg=t["bg_colors"][0])
+            self._bw = self._bh = 0
+            self._paint_bg()
+            self.apply_theme()
+            win.destroy()
+
+        tk.Button(win, text="保存并应用", command=apply_all, bg=t["accent"],
+                  fg="#0b1322", relief="flat", padx=18, pady=8).place(x=18, y=545)
+        tk.Button(win, text="取消", command=win.destroy, bg="#22232b", fg=FG,
+                  relief="flat", padx=18, pady=8).place(x=160, y=545)
 
     def _build_seal(self, root):
         bar = tk.Frame(root, bg="#15161a")
