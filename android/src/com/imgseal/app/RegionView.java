@@ -49,6 +49,12 @@ class RegionView extends View {
         pHint.setTextAlign(Paint.Align.CENTER);
     }
 
+    void setTheme(int accent,int secondary,int font) {
+        pFrame.setColor(accent);pFill.setColor(ThemeConfig.alpha(accent,20));pHint.setColor(secondary);
+        pHint.setTextSize(font*getResources().getDisplayMetrics().scaledDensity);
+        invalidate();
+    }
+
     void setBitmap(Bitmap b) {
         bmp = b;
         boxes.clear();
@@ -100,7 +106,11 @@ class RegionView extends View {
     @Override
     protected void onDraw(Canvas c) {
         if (bmp == null) {
-            c.drawText("点「选图片」", getWidth() / 2f, getHeight() / 2f, pHint);
+            float cx=getWidth()/2f,cy=getHeight()/2f;
+            float line=pHint.getFontSpacing()*1.3f;
+            c.drawText("＋",cx,cy-line,pHint);
+            c.drawText("选择图片，开始保护隐私",cx,cy+12,pHint);
+            c.drawText("拖动画框 · 轻点选框可移除",cx,cy+line+12,pHint);
             return;
         }
         c.drawBitmap(bmp, null, dst, pImg);

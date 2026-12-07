@@ -6,11 +6,15 @@ import tempfile
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import ttk
+import ui_dialogs as filedialog
+import ui_dialogs as messagebox
 
 from PIL import Image, ImageTk
 
 import vseal_core as vs
+import theme as th
+from ui_glass import paint_surface, empty_preview, ScrollPanel
 
 BG = "#15161a"
 CARD = "#1b1c22"
@@ -69,12 +73,16 @@ class VideoPanel(tk.Frame):
         self.canvas.bind("<Button-3>", lambda e: self.undo_box())
         self.canvas.bind("<Configure>", lambda e: self.redraw())
 
-        right = tk.Frame(body, bg=BG, width=320)
-        right.pack(side="right", fill="y", padx=(10, 0))
-        right.pack_propagate(False)
+        shell = tk.Frame(body, bg=BG, width=320)
+        shell._theme_role = "card"
+        shell.pack(side="right", fill="y", padx=(18, 0))
+        shell.pack_propagate(False)
+        settings = ScrollPanel(shell, self.app, th.derive(self.app.theme))
+        settings.pack(fill="both", expand=True)
+        right = settings.content
         pad = {"padx": 10, "pady": 4}
 
-        tk.Label(right, text="① 封面帧", bg=BG, fg=FG).pack(anchor="w", **pad)
+        tk.Label(right, text="封面帧", bg=BG, fg=FG, font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", **pad)
         row = tk.Frame(right, bg=BG)
         row.pack(fill="x", padx=10)
         self.lb_time = tk.Label(row, text="0.0 s", bg=BG, fg=MUT, width=7)
@@ -87,7 +95,7 @@ class VideoPanel(tk.Frame):
         self.scale_t.bind("<ButtonRelease-1>", lambda e: self.request_frame())
         self.scale_t.bind("<B1-Motion>", lambda e: self.request_frame(delay=260))
 
-        tk.Label(right, text="② 打码样式", bg=BG, fg=FG).pack(anchor="w", **pad)
+        tk.Label(right, text="打码样式", bg=BG, fg=FG).pack(anchor="w", **pad)
         row2 = tk.Frame(right, bg=BG)
         row2.pack(fill="x", padx=10)
         self.var_mode = tk.StringVar(value=vs.MODE_MOSAIC)
@@ -110,22 +118,23 @@ class VideoPanel(tk.Frame):
         tk.Button(right, text="清空框", command=self.clear_boxes, bg="#2a2b31",
                   fg="#c8c8d0", relief="flat", padx=10, pady=3).pack(anchor="w", padx=10)
 
-        tk.Label(right, text="③ 密码", bg=BG, fg=FG).pack(anchor="w", **pad)
+        tk.Label(right, text="已存密码", bg=BG, fg=FG).pack(anchor="w", **pad)
 
         prow = tk.Frame(right, bg=BG)
         prow.pack(fill="x", padx=10)
-        tk.Label(prow, text="已存", bg=BG, fg=MUT).pack(side="left")
-        self.pw_sel = ttk.Combobox(prow, width=9, state="readonly", values=[])
-        self.pw_sel.pack(side="left", padx=(4, 4), ipady=1)
+        self.pw_sel = ttk.Combobox(prow, width=7, state="readonly", values=[])
+        self.pw_sel.pack(side="left", padx=(4, 4), ipady=1, fill="x", expand=True)
         self.pw_sel.bind("<<ComboboxSelected>>", self.on_pw_pick)
-        tk.Button(prow, text="存", command=self.on_pw_store, bg="#2a2b31", fg="#c8c8d0",
+        tk.Button(prow, text="保存", command=self.on_pw_store, bg="#2a2b31", fg="#c8c8d0",
                   relief="flat", padx=7, pady=2).pack(side="left")
-        tk.Button(prow, text="删", command=self.on_pw_delete, bg="#2a2b31", fg="#c8c8d0",
+        tk.Button(prow, text="删除", command=self.on_pw_delete, bg="#2a2b31", fg="#c8c8d0",
                   relief="flat", padx=7, pady=2).pack(side="left", padx=(2, 0))
 
+        tk.Label(right, text="密码", bg=BG, fg=MUT).pack(anchor="w", padx=10, pady=(7, 0))
         self.pw1 = tk.Entry(right, show="•", bg=CARD2, fg=FG, insertbackground=FG,
                             relief="flat", font=("Consolas", 11))
         self.pw1.pack(fill="x", padx=10, pady=(4, 0), ipady=4)
+        tk.Label(right, text="确认密码（封存时填写）", bg=BG, fg=MUT).pack(anchor="w", padx=10, pady=(7, 0))
         self.pw2 = tk.Entry(right, show="•", bg=CARD2, fg=FG, insertbackground=FG,
                             relief="flat", font=("Consolas", 11))
         self.pw2.pack(fill="x", padx=10, pady=(4, 0), ipady=4)
@@ -136,12 +145,17 @@ class VideoPanel(tk.Frame):
                                  bg=ACC, fg=FG, relief="flat", padx=10, pady=7,
                                  state="disabled")
         self.bt_play.pack(fill="x", padx=10)
+        self.bt_save = tk.Button(right, text="解密后另存到…", command=self.do_unseal_save,
+                                 bg=CARD2, fg=FG, relief="flat", padx=10, pady=6,
+                                 state="disabled")
+        self.bt_save.pack(fill="x", padx=10, pady=(4, 0))
 
         self.pb = ttk.Progressbar(right, mode="determinate")
         self.pb.pack(fill="x", padx=10, pady=(6, 2))
         self.lb_log = tk.Label(right, text="", bg=BG, fg=MUT, wraplength=300,
                                justify="left")
         self.lb_log.pack(anchor="w", padx=10, pady=(0, 8))
+        self.lb_log.bind("<Configure>", lambda e: self.lb_log.configure(wraplength=max(80, e.width - 8)))
 
     # ── 文件 ──
     def pick_video(self):
@@ -181,11 +195,11 @@ class VideoPanel(tk.Frame):
             info = vs.probe(path)
             self.after(0, lambda: self._after_probe(info))
         except Exception as e:
-            self.after(0, lambda: self.log("读信息失败: %s" % e))
+            self.after(0, lambda error=e: self.log("读信息失败: %s" % error))
 
     def _after_probe(self, info):
         dur = info.get("duration") or 0
-        self.scale_t.configure(from_=0, to=max(0.1, dur))
+        self.scale_t.configure(state="normal", from_=0, to=max(0.1, dur))
         self.scale_t.set(min(1.0, dur * 0.25))
         self.lb_time.configure(text="%.1f s" % self.scale_t.get())
         self.log("时长 %.2fs  %dx%d" % (dur, info.get("width", 0), info.get("height", 0)))
@@ -207,6 +221,7 @@ class VideoPanel(tk.Frame):
         self.scale_t.configure(state="disabled")
         self.lb_hint.configure(text=os.path.basename(path))
         self.bt_play.configure(state="normal")
+        self.bt_save.configure(state="normal")
         self.log("已载入 %s  %.1fs  %dx%d  输密码解锁" % (
             h.get("name", "?"), h.get("dur", 0), h.get("w", 0), h.get("h", 0)))
         self.redraw()
@@ -233,7 +248,7 @@ class VideoPanel(tk.Frame):
                 im = vs.grab_frame(path, t)
                 self.after(0, lambda: self._after_frame(im, t))
             except Exception as e:
-                self.after(0, lambda: self.log("抽帧失败: %s" % e))
+                self.after(0, lambda error=e: self.log("抽帧失败: %s" % error))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -249,7 +264,9 @@ class VideoPanel(tk.Frame):
     def redraw(self):
         c = self.canvas
         c.delete("all")
+        paint_surface(c, self.app)
         if self.cover is None:
+            empty_preview(c, self.app, "选择视频或封存文件", "拖入视频设置封面，或打开 .vseal 解锁播放")
             return
         cw, ch = max(1, c.winfo_width()), max(1, c.winfo_height())
         if cw < 40 or ch < 40:
@@ -270,7 +287,7 @@ class VideoPanel(tk.Frame):
         for (x1, y1, x2, y2) in self.boxes:
             c.create_rectangle(self.ox + x1 * s, self.oy + y1 * s,
                                self.ox + x2 * s, self.oy + y2 * s,
-                               outline=WARN, width=2, dash=(5, 3))
+                               outline=th.derive(self.app.theme)["selection"], width=2, dash=(5, 3))
 
     def to_img(self, ex, ey):
         if self.cover is None:
@@ -292,7 +309,7 @@ class VideoPanel(tk.Frame):
         self.canvas.delete("rubber")
         s, ox, oy = self.scale, self.ox, self.oy
         self.canvas.create_rectangle(ox + x0 * s, oy + y0 * s, ox + x1 * s, oy + y1 * s,
-                                     outline="#ffffff", width=1, dash=(4, 2), tags="rubber")
+                                     outline=th.derive(self.app.theme)["selection"], width=1, dash=(4, 2), tags="rubber")
 
     def on_release(self, e):
         if self._drag is None:
@@ -339,46 +356,21 @@ class VideoPanel(tk.Frame):
             w.insert(0, pw)
 
     def on_pw_store(self):
-        pw = self.pw1.get()
-        if len(pw) < 6:
-            messagebox.showwarning("保存密码", "先在密码框里输好至少 6 位的密码，再点保存")
+        password = self.pw1.get()
+        if self.header is None and self.pw2.get() and self.pw2.get() != password:
+            messagebox.showwarning("保存密码", "两次输入不一致，请先确认密码。", parent=self)
             return
-        if self.pw2.get() and self.pw2.get() != pw:
-            messagebox.showwarning("保存密码", "两次输入不一致")
-            return
-        from tkinter import simpledialog
-        name = simpledialog.askstring("保存密码", "给这个密码起个名字：", parent=self)
-        if not name:
-            return
-        name = name.strip()[:24]
-        if not name:
-            return
-        try:
-            self.app.pwdb_save(name, pw)
-        except Exception as ex:
-            messagebox.showerror("保存失败", str(ex))
-            return
-        self.app.refresh_pw_sels()
-        self.pw_sel.set(name)
-        messagebox.showinfo("已保存", "已保存「%s」" % name)
+        self.app.save_password(password, self.pw_sel)
 
     def on_pw_delete(self):
-        name = self.pw_sel.get()
-        if not name:
-            messagebox.showinfo("删除", "先在下拉里选中一条")
-            return
-        if not messagebox.askyesno("删除", "删除已保存的「%s」？" % name):
-            return
-        try:
-            self.app.pwdb_delete(name)
-        except Exception as ex:
-            messagebox.showerror("删除失败", str(ex))
-            return
-        self.app.refresh_pw_sels()
+        self.app.delete_password(self.pw_sel)
 
     # ── 操作 ──
     def log(self, msg):
-        self.lb_log.configure(text=msg)
+        colors = th.derive(self.app.theme)
+        error = "失败" in msg or "错误" in msg
+        self.lb_log._theme_role = "danger" if error else "muted"
+        self.lb_log.configure(text=msg, fg=colors["danger"] if error else colors["muted"])
 
     def set_progress(self, done, total):
         self.pb["maximum"] = max(1, total)
@@ -415,7 +407,7 @@ class VideoPanel(tk.Frame):
                     progress=lambda d, t: self.after(0, lambda: self.set_progress(d, t)))
                 self.after(0, lambda: self._seal_done(out_path, n))
             except Exception as e:
-                self.after(0, lambda: self._seal_fail(e))
+                self.after(0, lambda error=e: self._seal_fail(error))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -440,6 +432,7 @@ class VideoPanel(tk.Frame):
             return
         self.busy = True
         self.bt_play.configure(state="disabled")
+        self.bt_save.configure(state="disabled")
         self.log("正在解密…")
         path = self.seal_path
 
@@ -451,13 +444,14 @@ class VideoPanel(tk.Frame):
                     progress=lambda d, t: self.after(0, lambda: self.set_progress(d, t)))
                 self.after(0, lambda: self._unseal_done(out, out_dir, hdr))
             except Exception as e:
-                self.after(0, lambda: self._unseal_fail(e))
+                self.after(0, lambda error=e: self._unseal_fail(error))
 
         threading.Thread(target=work, daemon=True).start()
 
     def _unseal_done(self, out, out_dir, hdr):
         self.busy = False
         self.bt_play.configure(state="normal")
+        self.bt_save.configure(state="normal")
         self.temp_dirs.append(out_dir)
         self.pb["value"] = self.pb["maximum"]
         self.log("已解密，正在打开播放器…")
@@ -469,10 +463,62 @@ class VideoPanel(tk.Frame):
     def _unseal_fail(self, e):
         self.busy = False
         self.bt_play.configure(state="normal")
+        self.bt_save.configure(state="normal")
         if type(e).__name__ == "InvalidTag":
             messagebox.showerror("解不开", "密码不对，或者文件被改过")
         else:
             messagebox.showerror("解密失败", str(e))
+
+    def do_unseal_save(self):
+        if self.busy or not self.seal_path:
+            return
+        pw = self.pw1.get()
+        if not pw:
+            messagebox.showwarning("要密码", "输入封存时设的密码", parent=self)
+            return
+        name = (self.header or {}).get("name") or "video.mp4"
+        ext = os.path.splitext(name)[1] or ".mp4"
+        default_dir = os.path.dirname(os.path.abspath(self.seal_path))
+        target = filedialog.asksaveasfilename(
+            title="解密后另存为",
+            parent=self,
+            initialdir=default_dir,
+            initialfile=name,
+            defaultextension=ext,
+            filetypes=[("视频", "*.mp4 *.mov *.mkv *.webm *.m4v"), ("所有文件", "*")])
+        if not target:
+            return
+        self.busy = True
+        self.bt_play.configure(state="disabled")
+        self.bt_save.configure(state="disabled")
+        self.log("正在解密并保存…")
+        path = self.seal_path
+
+        def work():
+            try:
+                out, _hdr = vs.unseal_video(
+                    path, pw, out_path=target,
+                    progress=lambda d, t: self.after(0, lambda: self.set_progress(d, t)))
+                self.after(0, lambda: self._saved_done(out))
+            except Exception as e:
+                self.after(0, lambda error=e: self._unseal_fail(error))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _saved_done(self, out):
+        self.busy = False
+        self.bt_play.configure(state="normal")
+        self.bt_save.configure(state="normal")
+        self.pb["value"] = self.pb["maximum"]
+        mb = os.path.getsize(out) / 1048576.0
+        self.log("已保存：%s（%.1f MB）" % (out, mb))
+        if messagebox.askyesno("已保存",
+                               "解密文件已保存到：\n%s\n\n现在打开所在文件夹？" % out,
+                               parent=self):
+            try:
+                os.startfile(os.path.dirname(os.path.abspath(out)))
+            except Exception:
+                pass
 
     def cleanup(self):
         for d in self.temp_dirs:

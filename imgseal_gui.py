@@ -34,7 +34,11 @@ import struct
 import sys
 import threading
 import tkinter as tk
-from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
+from tkinter import ttk
+import ui_dialogs as colorchooser
+import ui_dialogs as filedialog
+import ui_dialogs as messagebox
+import ui_dialogs as simpledialog
 
 try:
     from PIL import Image, ImageDraw, ImageFilter, ImageTk
@@ -47,7 +51,7 @@ except ImportError:
     sys.exit("缺 cryptography：pip install cryptography")
 
 import theme as th                      # 玻璃拟态主题（可自定义）
-from ui_glass import Segmented, GlassButton  # 自绘圆角控件
+from ui_glass import Segmented, GlassButton, paint_surface, empty_preview, ScrollPanel  # 自绘圆角控件
 
 
 
@@ -542,6 +546,7 @@ class BatchDrawer(tk.Toplevel):
 
         self.after(80, self.redraw)
         self.show(0)
+        parent.style_dialog(self)
 
     # ── 翻页 ──
     def show(self, i):
@@ -586,8 +591,9 @@ class BatchDrawer(tk.Toplevel):
     def redraw(self):
         c = self.canvas
         c.delete("all")
+        paint_surface(c, self.master)
         if self.img is None:
-            c.create_text(20, 20, anchor="nw", fill="#6c6c7a",
+            c.create_text(20, 20, anchor="nw", fill=th.derive(self.master.theme)["muted"],
                           text="这张图打不开 —— 按「下一张」跳过它")
             return
         cw, ch = c.winfo_width(), c.winfo_height()
@@ -605,7 +611,7 @@ class BatchDrawer(tk.Toplevel):
             c.create_rectangle(
                 self.ox + x1 * self.scale, self.oy + y1 * self.scale,
                 self.ox + x2 * self.scale, self.oy + y2 * self.scale,
-                outline="#ff6b6b", width=2)
+                outline=th.derive(self.master.theme)["selection"], width=2)
 
     def to_img(self, cx, cy):
         if not self.scale:
@@ -634,7 +640,7 @@ class BatchDrawer(tk.Toplevel):
             self.oy + min(y0, y1) * self.scale,
             self.ox + max(x0, x1) * self.scale,
             self.oy + max(y0, y1) * self.scale,
-            outline="#ffd166", width=2, dash=(4, 3))
+            outline=th.derive(self.master.theme)["selection"], width=2, dash=(4, 3))
 
     def on_up(self, e):
         if self.img is None or self._drag is None:
@@ -711,6 +717,7 @@ class _Progress:
         self.sub = tk.Label(self.win, text="", bg="#15161a",
                             fg="#6c6c7a", anchor="w", width=44)
         self.sub.pack(padx=16, pady=(0, 14))
+        parent.style_dialog(self.win)
         self.win.update_idletasks()
 
     def step(self, i, total, name):
@@ -738,14 +745,15 @@ class App(_BaseTk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("1080x760")
-        self.minsize(820, 600)
+        self.geometry("1180x820")
+        self.minsize(1020, 740)
         self.theme = th.load()
         self.configure(bg=self.theme["bg_colors"][0])
 
         # 窗口级背景（渐变 + 光斑 + 颗粒）。Tk 没有控件级透明，玻璃感靠
         # 「预渲染背景图 + 面板混色近似」实现。
         self._bgph = None
+        self._background = None
         self._bw = self._bh = 0
         self._bg_timer = None
         self.bg_label = tk.Label(self, bd=0, highlightthickness=0)
@@ -774,46 +782,55 @@ class App(_BaseTk):
 
     # ── 布局 ──
     def _build_ui(self):
-        # 顶部：图片 / 视频 两个模式按钮
-        top = tk.Frame(self, bg="#15161a")
-        top.pack(fill="x", padx=14, pady=(10, 0))
+        d = th.derive(self.theme)
+        top = tk.Frame(self, bg=d["bg"])
+        top.pack(fill="x", padx=28, pady=(24, 18))
+        brand = tk.Frame(top, bg=d["bg"])
+        brand.pack(side="left")
+        tk.Label(brand, text="ImgSeal", font=("Microsoft YaHei UI", 25, "bold"),
+                 bg=d["bg"], fg=d["text"]).pack(anchor="w")
+        subtitle = tk.Label(brand, text="图片与视频 · 本地加密", bg=d["bg"], fg=d["muted"])
+        subtitle._theme_role = "muted"
+        subtitle.pack(anchor="w", pady=(3, 0))
         self.var_kind = tk.StringVar(value="image")
-        self.btn_img = tk.Radiobutton(
-            top, text="  图片加密  ", value="image", variable=self.var_kind,
-            indicatoron=False, command=self.switch_kind, bg="#2b3a55", fg="#e8e8ee",
-            selectcolor="#2b3a55", activebackground="#2b3a55", activeforeground="#ffffff",
-            relief="flat", bd=0, padx=12, pady=5, cursor="hand2")
-        self.btn_img.pack(side="left")
-        self.btn_vid = tk.Radiobutton(
-            top, text="  视频加密  ", value="video", variable=self.var_kind,
-            indicatoron=False, command=self.switch_kind, bg="#22232b", fg="#c8c8d0",
-            selectcolor="#2b3a55", activebackground="#2b3a55", activeforeground="#ffffff",
-            relief="flat", bd=0, padx=12, pady=5, cursor="hand2")
-        self.btn_vid.pack(side="left", padx=6)
-        self.btn_img.configure(command=self.switch_kind)
-        self.btn_vid.configure(command=self.switch_kind)
+        self.kind_switch = Segmented(top, [("image", "图片"), ("video", "视频")],
+                                     lambda value: (self.var_kind.set(value), self.switch_kind()),
+                                     d, height=46)
+        self.kind_switch.pack(side="left", padx=46, pady=12)
+        self.kind_switch.configure(width=230)
+        self.btn_theme = GlassButton(top, "设置与外观", self.open_theme_dialog, d,
+                                     width=130, height=42, bg=d["bg"])
+        self.btn_theme.pack(side="right", pady=14)
 
-        self.btn_theme = tk.Button(
-            top, text="外观…", command=self.open_theme_dialog, bg="#22232b",
-            fg="#c8c8d0", activebackground="#2b3a55", activeforeground="#ffffff",
-            relief="flat", bd=0, padx=12, pady=5, cursor="hand2")
-        self.btn_theme.pack(side="right")
-
-        self.body = tk.Frame(self, bg="#15161a")
-        self.body.pack(fill="both", expand=True)
-
-        self.img_frame = tk.Frame(self.body, bg="#15161a")
+        self.body = tk.Frame(self, bg=d["bg"])
+        self.body.pack(fill="both", expand=True, padx=28, pady=(0, 24))
+        self.img_frame = tk.Frame(self.body, bg=d["bg"])
         self.img_frame.pack(fill="both", expand=True)
         self.vid_frame = None
-
-        nb = ttk.Notebook(self.img_frame)
-        nb.pack(fill="both", expand=True, padx=10, pady=10)
-        self.seal_tab = tk.Frame(nb, bg="#15161a")
-        self.open_tab = tk.Frame(nb, bg="#15161a")
-        nb.add(self.seal_tab, text="  封存  ")
-        nb.add(self.open_tab, text="  解锁  ")
+        action_bar = tk.Frame(self.img_frame, bg=d["bg"])
+        action_bar.pack(fill="x", pady=(0, 14))
+        self.action_switch = Segmented(action_bar, [("seal", "封存图片"), ("open", "解锁图片")],
+                                       self._select_image_page, d, height=42)
+        self.action_switch.pack(side="left")
+        self.action_switch.configure(width=254)
+        self.mode_caption = tk.Label(action_bar, text="选区打码，凭密码恢复原图",
+                                     bg=d["bg"], fg=d["muted"])
+        self.mode_caption._theme_role = "muted"
+        self.mode_caption.pack(side="left", padx=22)
+        self.seal_tab = tk.Frame(self.img_frame, bg=d["bg"])
+        self.open_tab = tk.Frame(self.img_frame, bg=d["bg"])
         self._build_seal(self.seal_tab)
         self._build_open(self.open_tab)
+        self.seal_tab.pack(fill="both", expand=True)
+
+    def _select_image_page(self, action):
+        self.seal_tab.pack_forget()
+        self.open_tab.pack_forget()
+        (self.seal_tab if action == "seal" else self.open_tab).pack(fill="both", expand=True)
+        self.mode_caption.configure(text="选区打码，凭密码恢复原图" if action == "seal"
+                                    else "载入封存图片，还原隐藏区域")
+        self.redraw()
+        self._redraw_open()
 
     def switch_kind(self):
         if self.var_kind.get() == "image":
@@ -826,6 +843,8 @@ class App(_BaseTk):
                 self.vid_frame = VideoPanel(self.body, self)
             self.vid_frame.pack(fill="both", expand=True)
             self.refresh_pw_sels()
+        self.kind_switch.set_value(self.var_kind.get())
+        self.apply_theme()
 
     # ── 主题 / 外观 ──
     def _on_resize_bg(self, e=None):
@@ -850,355 +869,239 @@ class App(_BaseTk):
             im = th.render_background(w, h, self.theme)
         except Exception:
             return
+        self._background = im
         self._bgph = ImageTk.PhotoImage(im)
         self.bg_label.configure(image=self._bgph)
         self.bg_label.lower()
+        self.redraw()
+        self._redraw_open()
+        if self.vid_frame is not None:
+            self.vid_frame.redraw()
 
     def apply_theme(self):
-        t, d = self.theme, th.derive(self.theme)
-        MAP = {
-            "#15161a": d["panel"], "#0e0f12": th.mix(d["bg"], "#000000", 0.35),
-            "#22232b": d["field"], "#2a2b31": d["panel2"],
-            "#2b3a55": d["accent"], "#1d1d25": d["panel"], "#1e1e26": d["panel"],
-            "#141418": t["bg_colors"][0], "#24242e": d["field"], "#30303c": d["panel2"],
-            "#e8e8ee": d["text"], "#e9e9ef": d["text"], "#c8c8d0": d["text"],
-            "#9a9aa8": d["muted"], "#8fb3e8": d["muted"], "#85859a": d["muted"],
-        }
-
-        def rec(w):
-            for o in list(w.winfo_children()):
-                for opt in ("bg", "fg", "activebackground", "activeforeground",
-                            "selectcolor", "troughcolor", "highlightbackground"):
-                    try:
-                        v = o.cget(opt)
-                    except Exception:
-                        continue
-                    if isinstance(v, str) and v.lower() in MAP:
-                        try:
-                            o.configure(**{opt: MAP[v.lower()]})
-                        except Exception:
-                            pass
-                rec(o)
-
-        rec(self)
-        try:
-            self.btn_img.configure(bg=d["accent"], fg=d["on_accent"],
-                                   selectcolor=d["accent"],
-                                   activebackground=d["accent"])
-        except Exception:
-            pass
+        d = th.derive(self.theme)
+        scale = float(self.theme.get("font_scale", 1))
+        self.configure(bg=d["bg"])
+        def restyle(parent, background):
+            for w in parent.winfo_children():
+                if w is self.bg_label or isinstance(w, tk.Toplevel):
+                    continue
+                role = getattr(w, "_theme_role", "")
+                if isinstance(w, GlassButton):
+                    w.colors = d
+                    w.font = ("Microsoft YaHei UI", round(10 * scale))
+                    w.configure(bg=background)
+                    w.draw()
+                elif isinstance(w, Segmented):
+                    w.colors = d
+                    w.font_scale = scale
+                    w.configure(bg=background)
+                    w.draw()
+                elif isinstance(w, tk.Frame):
+                    fill = d["panel"] if role == "card" else background
+                    w.configure(bg=fill)
+                    if role == "card":
+                        w.configure(highlightthickness=1, highlightbackground=d["line"])
+                    restyle(w, fill)
+                    continue
+                elif isinstance(w, tk.Label):
+                    if not hasattr(w, "_base_font"):
+                        import tkinter.font as tkfont
+                        f = tkfont.Font(font=w.cget("font"))
+                        w._base_font = (f.actual("family"), abs(f.actual("size")), f.actual("weight"))
+                        w._is_muted = role == "muted" or w.cget("fg").lower() == d["muted"] or w.cget("fg").lower() in (
+                            "#9a9aa8", "#8fb3e8", "#85859a", "#6c6c7a", "#7c9cc4")
+                    family, size, weight = w._base_font
+                    w.configure(bg=background, fg=d["danger"] if role == "danger" else d["muted"] if w._is_muted else d["text"],
+                                font=(family, max(8, round(size * scale)), weight))
+                elif isinstance(w, tk.Button):
+                    if not hasattr(w, "_is_primary"):
+                        w._is_primary = w.cget("bg").lower() in ("#2b3a55", "#3a5a8c")
+                    w.configure(bg=d["accent"] if w._is_primary else d["panel2"],
+                                fg=d["on_accent"] if w._is_primary else d["text"],
+                                activebackground=d["panel_hi"], activeforeground=d["text"],
+                                disabledforeground=d["muted"], relief="flat", bd=0,
+                                font=("Microsoft YaHei UI", round(10 * scale)),
+                                cursor="hand2", padx=12, pady=7)
+                elif isinstance(w, ttk.Widget):
+                    pass
+                elif isinstance(w, tk.Entry):
+                    w.configure(bg=d["field"], fg=d["text"], insertbackground=d["text"],
+                                selectbackground=d["accent"], selectforeground=d["on_accent"],
+                                highlightbackground=d["line"], highlightcolor=d["accent"],
+                                highlightthickness=1, relief="flat",
+                                font=("Microsoft YaHei UI", round(11 * scale)))
+                elif isinstance(w, (tk.Checkbutton, tk.Radiobutton)):
+                    w.configure(bg=background, fg=d["text"], activebackground=background,
+                                activeforeground=d["text"], selectcolor=d["field"],
+                                font=("Microsoft YaHei UI", round(10 * scale)))
+                elif isinstance(w, tk.Scale):
+                    w.configure(bg=background, fg=d["muted"], troughcolor=d["field"],
+                                activebackground=d["accent"], highlightthickness=0,
+                                font=("Microsoft YaHei UI", round(9 * scale)))
+                elif isinstance(w, tk.Canvas):
+                    w.configure(bg=d["panel"] if role == "card_scroll" else d["bg"])
+                elif isinstance(w, tk.Scrollbar):
+                    w.configure(bg=d["panel2"], troughcolor=d["panel"],
+                                activebackground=d["accent"], relief="flat", bd=0)
+                restyle(w, background)
+        self._style_widgets = restyle
+        restyle(self, d["bg"])
         st = ttk.Style(self)
-        try:
+        if st.theme_use() != "clam":
             st.theme_use("clam")
-        except Exception:
-            pass
-        st.configure("TNotebook", background=d["panel"], borderwidth=0)
-        st.configure("TNotebook.Tab", background=d["field"], foreground=t["text"],
-                     padding=(18, 6), borderwidth=0)
-        st.map("TNotebook.Tab",
-               background=[("selected", d["panel2"])],
-               foreground=[("selected", t["text"])])
-        st.configure("TCombobox", fieldbackground=d["field"], background=d["field"],
-                     foreground=t["text"], arrowcolor=t["muted"])
+        st.configure("TCombobox", fieldbackground=d["field"], background=d["panel2"],
+                     foreground=d["text"], arrowcolor=d["muted"], bordercolor=d["line"],
+                     lightcolor=d["line"], darkcolor=d["line"], padding=5,
+                     font=("Microsoft YaHei UI", round(10 * scale)))
+        st.map("TCombobox", fieldbackground=[("readonly", d["field"])],
+               foreground=[("readonly", d["text"]), ("disabled", d["muted"])],
+               selectbackground=[("readonly", d["field"])],
+               selectforeground=[("readonly", d["text"])])
+        st.configure("Horizontal.TProgressbar", background=d["accent"],
+                     troughcolor=d["field"], borderwidth=0, thickness=5)
+        st.configure("Vertical.TScrollbar", background=d["panel2"], troughcolor=d["field"],
+                     arrowcolor=d["muted"], bordercolor=d["panel"], lightcolor=d["panel2"],
+                     darkcolor=d["panel2"], gripcount=0, arrowsize=12)
+        st.map("Vertical.TScrollbar", background=[("active", d["line_hi"])])
+        self.option_add("*TCombobox*Listbox.background", d["field"])
+        self.option_add("*TCombobox*Listbox.foreground", d["text"])
+        self.option_add("*TCombobox*Listbox.selectBackground", d["accent"])
+        self.option_add("*TCombobox*Listbox.selectForeground", d["on_accent"])
+        self.after_idle(lambda: messagebox.style_caption(self))
+        self.redraw()
+        self._redraw_open()
+        if self.vid_frame is not None:
+            self.vid_frame.redraw()
 
     def open_theme_dialog(self):
-        t = th.load()
-        t["bg_colors"] = list(t.get("bg_colors") or ["#060a13", "#0b1322", "#16233a"])
-        win = tk.Toplevel(self)
-        win.title("外观设置 · 玻璃拟态")
-        win.configure(bg=t["bg_colors"][1])
-        win.transient(self)
-        win.grab_set()
-        w, h = 470, 640
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        x, y = max(0, (sw - w) // 2), max(0, (sh - h) // 2 - 30)
-        win.geometry("%dx%d+%d+%d" % (w, h, x, y))
-        BG, FG, MUT = t["bg_colors"][1], t["text"], t["muted"]
+        from theme_editor import ThemeDialog
+        ThemeDialog(self)
 
-        def head(y, txt):
-            tk.Label(win, text=txt, bg=BG, fg=MUT,
-                     font=("Microsoft YaHei UI", 9)).place(x=18, y=y)
-
-        def cb_color(x, y, get, set_, w=46, h=26):
-            b = tk.Button(win, bg=get(), relief="flat", bd=0,
-                          highlightthickness=1, highlightbackground="#33517a",
-                          width=4, command=lambda: choose(x, y))
-            b.place(x=x, y=y, width=w, height=h)
-            return b
-
-        def choose(x, y):
-            pass
-
-        # 背景模式
-        head(16, "背景")
-        mode_lb = {"渐变": "gradient", "纯色": "solid", "图片": "image"}
-        rev = {v: k for k, v in mode_lb.items()}
-        var_mode = tk.StringVar(value=rev.get(t.get("bg_mode", "gradient"), "渐变"))
-        om = tk.OptionMenu(win, var_mode, *mode_lb.keys())
-        om.configure(bg="#22232b", fg=FG, activebackground="#2b3a55",
-                     activeforeground="#ffffff", relief="flat", bd=0,
-                     highlightthickness=0, width=8, anchor="w",
-                     font=("Microsoft YaHei UI", 9))
-        om["menu"].configure(bg="#16233a", fg=FG, activebackground="#2b3a55",
-                             activeforeground="#ffffff", relief="flat", bd=0)
-        om.place(x=90, y=10)
-
-        # 三个背景色 + 主色 + 文字 + 次要
-        sw = []
-        def make_swatch(key, idx, x, y, label):
-            def on_click():
-                cur = t["bg_colors"][idx] if idx is not None else t.get(key, "#ffffff")
-                c = colorchooser.askcolor(initialcolor=cur, parent=win)[1]
-                if not c:
-                    return
-                if idx is not None:
-                    t["bg_colors"][idx] = c
-                else:
-                    t[key] = c
-                b.configure(bg=c)
-                if key == "accent" or idx is not None:
-                    win.configure(bg=t["bg_colors"][1])
-            b = tk.Button(win, bg=(t["bg_colors"][idx] if idx is not None else t.get(key)),
-                          relief="flat", bd=0, highlightthickness=1,
-                          highlightbackground="#33517a", command=on_click)
-            b.place(x=x, y=y, width=52, height=26)
-            tk.Label(win, text=label, bg=BG, fg=MUT,
-                     font=("Microsoft YaHei UI", 8)).place(x=x, y=y + 28)
-            sw.append(b)
-
-        head(48, "配色")
-        make_swatch("bg_colors", 0, 18, 70, "深底")
-        make_swatch("bg_colors", 1, 78, 70, "夜")
-        make_swatch("bg_colors", 2, 138, 70, "钢")
-        make_swatch("accent", None, 198, 70, "强调")
-        make_swatch("text", None, 258, 70, "文字")
-        make_swatch("muted", None, 318, 70, "次要")
-
-        # 背景图
-        head(118, "背景图")
-        img_lb = tk.Label(win, text=(t.get("bg_image") or "（未选择）"), bg=BG,
-                          fg=MUT, anchor="w", font=("Microsoft YaHei UI", 8))
-        img_lb.place(x=90, y=118, width=250)
-
-        def pick_img():
-            p = filedialog.askopenfilename(
-                parent=win, title="选背景图",
-                filetypes=[("图片", "*.jpg *.jpeg *.png *.webp *.bmp"), ("全部", "*.*")])
-            if p:
-                t["bg_image"] = p
-                t["bg_mode"] = "image"
-                var_mode.set("图片")
-                img_lb.configure(text=p)
-
-        tk.Button(win, text="选择…", command=pick_img, bg="#22232b", fg=FG,
-                  relief="flat", padx=8, pady=2).place(x=350, y=114)
-
-        # 滑块
-        def slider(y, label, key, lo, hi, res, fmt):
-            head(y, label)
-            v = tk.DoubleVar(value=float(t.get(key, lo)))
-            sc = tk.Scale(win, from_=lo, to=hi, resolution=res, orient="horizontal",
-                          variable=v, bg=BG, fg=MUT, troughcolor="#16233a",
-                          highlightthickness=0, bd=0, showvalue=True,
-                          length=270, sliderrelief="flat")
-            sc.place(x=100, y=y + 10)
-            v.trace_add("write", lambda *a: t.__setitem__(key, round(float(v.get()), 3)))
-            return v
-
-        slider(150, "玻璃透明", "glass_alpha", 0.02, 0.16, 0.01, "")
-        slider(212, "模糊半径", "blur", 0, 80, 1, "")
-        slider(274, "颗粒", "grain", 0.0, 0.08, 0.005, "")
-
-        # 预览
-        head(330, "预览")
-        prev = tk.Label(win, bg="#060a13", bd=0)
-        prev.place(x=18, y=352, width=434, height=170)
-
-        def refresh_prev():
-            try:
-                im = th.render_background(434, 170, t)
-                ph = ImageTk.PhotoImage(im)
-                prev.configure(image=ph)
-                prev.image = ph
-            except Exception:
-                pass
-
-        refresh_prev()
-        win.after(200, refresh_prev)
-
-        def apply_all():
-            t["bg_mode"] = mode_lb.get(var_mode.get(), "gradient")
-            try:
-                th.save(t)
-            except Exception as e:
-                messagebox.showerror("保存失败", str(e), parent=win)
-                return
-            self.theme = t
-            self.configure(bg=t["bg_colors"][0])
-            self._bw = self._bh = 0
-            self._paint_bg()
+    def style_dialog(self, window):
+        if not hasattr(self, "_style_widgets"):
             self.apply_theme()
-            win.destroy()
-
-        tk.Button(win, text="保存并应用", command=apply_all, bg=t["accent"],
-                  fg="#0b1322", relief="flat", padx=18, pady=8).place(x=18, y=545)
-        tk.Button(win, text="取消", command=win.destroy, bg="#22232b", fg=FG,
-                  relief="flat", padx=18, pady=8).place(x=160, y=545)
+        color = th.derive(self.theme)["panel"]
+        window.configure(bg=color)
+        self._style_widgets(window, color)
+        window.after_idle(lambda: messagebox.style_caption(window))
 
     def _build_seal(self, root):
-        bar = tk.Frame(root, bg="#15161a")
-        bar.pack(fill="x", pady=(8, 4))
-
-        tk.Button(bar, text="打开图片", command=self.pick_image,
-                  bg="#2b3a55", fg="#e8e8ee", relief="flat",
-                  padx=14, pady=6).pack(side="left")
-        tk.Button(bar, text="清空框", command=self.clear_boxes,
-                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
-                  padx=12, pady=6).pack(side="left", padx=8)
-        tk.Button(bar, text="批量封存…", command=self.do_batch_seal,
-                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
-                  padx=12, pady=6).pack(side="right")
-
-        tk.Label(bar, text="打码：", bg="#15161a", fg="#9a9aa8").pack(
-            side="left", padx=(16, 2))
-        self.mode = ttk.Combobox(bar, width=8, state="readonly",
-                                 values=["马赛克", "高斯模糊", "纯色块"])
-        self.mode.current(0)
-        self.mode.pack(side="left")
-
-        tk.Label(bar, text="  强度", bg="#15161a", fg="#9a9aa8").pack(side="left")
-        self.strength = tk.Scale(bar, from_=4, to=40, orient="horizontal",
-                                 length=120, bg="#15161a", fg="#9a9aa8",
-                                 highlightthickness=0, bd=0)
-        self.strength.set(14)
-        self.strength.pack(side="left")
-
-        # 导出位置 ────────────────────────────────────────────────
-        outbar = tk.Frame(root, bg="#15161a")
-        outbar.pack(fill="x", pady=(2, 0))
-
-        tk.Label(outbar, text="输出到", bg="#15161a",
-                 fg="#9a9aa8").pack(side="left")
-        self.out_label = tk.Label(outbar, text="（跟源图同目录）", bg="#15161a",
-                                  fg="#8fb3e8", anchor="w")
-        self.out_label.pack(side="left", padx=6)
-        tk.Button(outbar, text="更改", command=self.pick_out_dir,
-                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
-                  padx=10, pady=3).pack(side="left")
-        tk.Button(outbar, text="跟源图", command=self.reset_out_dir,
-                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
-                  padx=10, pady=3).pack(side="left", padx=6)
-
-        self.mk_sub = tk.BooleanVar(value=True)
-        tk.Checkbutton(outbar, text="每张图单独建子文件夹",
-                       variable=self.mk_sub, bg="#15161a", fg="#c8c8d0",
-                       selectcolor="#22232b", activebackground="#15161a",
-                       activeforeground="#e8e8ee", relief="flat",
-                       bd=0).pack(side="right")
-
-        self.canvas = tk.Canvas(root, bg="#0e0f12", highlightthickness=0,
-                                cursor="crosshair")
-        self.canvas.pack(fill="both", expand=True, pady=6)
+        d = th.derive(self.theme)
+        shell = tk.Frame(root, width=302, bg=d["panel"])
+        shell._theme_role = "card"
+        shell.pack(side="right", fill="y", padx=(18, 0))
+        shell.pack_propagate(False)
+        GlassButton(shell, "封存并导出", self.do_seal, d, width=260, height=46,
+                    kind="primary").pack(side="bottom", fill="x", padx=16, pady=16)
+        settings = ScrollPanel(shell, self, d)
+        settings.pack(fill="both", expand=True)
+        side = settings.content
+        editor = tk.Frame(root, bg=d["bg"])
+        editor.pack(side="left", fill="both", expand=True)
+        bar = tk.Frame(editor, bg=d["bg"])
+        bar.pack(fill="x", pady=(0, 12))
+        GlassButton(bar, "打开图片", self.pick_image, d, width=118, height=40).pack(side="left")
+        GlassButton(bar, "清空选区", self.clear_boxes, d, width=118, height=40).pack(side="left", padx=8)
+        GlassButton(bar, "批量封存", self.do_batch_seal, d, width=118, height=40).pack(side="right")
+        self.canvas = tk.Canvas(editor, bg=d["bg"], highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Button-1>", self.on_down)
         self.canvas.bind("<B1-Motion>", self.on_drag)
         self.canvas.bind("<ButtonRelease-1>", self.on_up)
         self.canvas.bind("<Button-3>", self.on_right)
         self.canvas.bind("<Configure>", lambda e: self.redraw())
-
-        # 拖拽：从资源管理器把图片拖进来直接载入
         if DND_OK:
             self.canvas.drop_target_register(DND_FILES)
             self.canvas.dnd_bind("<<Drop>>", lambda e: self.on_drop(e, "seal"))
+        self.hint = tk.Label(editor, text="拖动框选隐藏区域 · 右键删除选区", anchor="w",
+                             justify="left", wraplength=600, bg=d["bg"], fg=d["muted"])
+        self.hint._theme_role = "muted"
+        self.hint.pack(fill="x", pady=(12, 0))
 
-        foot = tk.Frame(root, bg="#15161a")
-        foot.pack(fill="x", pady=(0, 8))
-
-        tk.Label(foot, text="已存", bg="#15161a",
-                 fg="#9a9aa8").pack(side="left")
-        self.pw_sel = ttk.Combobox(foot, width=10, state="readonly", values=[])
-        self.pw_sel.pack(side="left", padx=(4, 4), ipady=1)
+        tk.Label(side, text="封存设置", font=("Microsoft YaHei UI", 15, "bold"),
+                 bg=d["panel"], fg=d["text"]).pack(anchor="w", pady=(0, 14))
+        tk.Label(side, text="打码样式", bg=d["panel"], fg=d["muted"]).pack(anchor="w")
+        self.mode = ttk.Combobox(side, state="readonly", values=["马赛克", "高斯模糊", "纯色块"])
+        self.mode.current(0)
+        self.mode.pack(fill="x", pady=(6, 12))
+        tk.Label(side, text="打码强度", bg=d["panel"], fg=d["muted"]).pack(anchor="w")
+        self.strength = tk.Scale(side, from_=4, to=40, orient="horizontal",
+                                 highlightthickness=0, bd=0, bg=d["panel"], fg=d["text"])
+        self.strength.set(14)
+        self.strength.pack(fill="x", pady=(0, 12))
+        tk.Label(side, text="已存密码", bg=d["panel"], fg=d["muted"]).pack(anchor="w")
+        row = tk.Frame(side, bg=d["panel"])
+        row.pack(fill="x", pady=(6, 10))
+        self.pw_sel = ttk.Combobox(row, width=8, state="readonly", values=[])
+        self.pw_sel.pack(side="left", fill="x", expand=True)
         self.pw_sel.bind("<<ComboboxSelected>>", self.on_pw_pick)
-        tk.Button(foot, text="存", command=self.on_pw_store,
-                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
-                  padx=7, pady=2).pack(side="left")
-        tk.Button(foot, text="删", command=self.on_pw_delete,
-                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
-                  padx=7, pady=2).pack(side="left", padx=(2, 12))
-
-        tk.Label(foot, text="密码", bg="#15161a", fg="#9a9aa8").pack(side="left")
-        self.pw1 = tk.Entry(foot, show="•", width=18, bg="#22232b",
-                            fg="#e8e8ee", insertbackground="#e8e8ee",
-                            relief="flat", highlightthickness=1,
-                            highlightbackground="#3f4150",
-                            highlightcolor="#6a8ec8")
-        self.pw1.pack(side="left", padx=6, ipady=4)
-        tk.Label(foot, text="再输一次", bg="#15161a",
-                 fg="#9a9aa8").pack(side="left")
-        self.pw2 = tk.Entry(foot, show="•", width=18, bg="#22232b",
-                            fg="#e8e8ee", insertbackground="#e8e8ee",
-                            relief="flat", highlightthickness=1,
-                            highlightbackground="#3f4150",
-                            highlightcolor="#6a8ec8")
-        self.pw2.pack(side="left", padx=6, ipady=4)
-
-        tk.Button(foot, text="封存并导出", command=self.do_seal,
-                  bg="#3a5a8c", fg="#ffffff", relief="flat",
-                  padx=18, pady=6).pack(side="right")
-
-        self.hint = tk.Label(root, bg="#15161a", fg="#6c6c7a",
-                             anchor="w", justify="left",
-                             text="拖鼠标框选要隐藏的位置（可多块）· 右键点框可删 · 其余部分原样保留")
-        self.hint.pack(fill="x", pady=(0, 6))
+        tk.Button(row, text="保存", command=self.on_pw_store).pack(side="left", padx=(5, 2))
+        tk.Button(row, text="删除", command=self.on_pw_delete).pack(side="left")
+        tk.Label(side, text="密码", bg=d["panel"], fg=d["muted"]).pack(anchor="w")
+        self.pw1 = tk.Entry(side, show="•", relief="flat")
+        self.pw1.pack(fill="x", ipady=8, pady=(5, 9))
+        tk.Label(side, text="确认密码", bg=d["panel"], fg=d["muted"]).pack(anchor="w")
+        self.pw2 = tk.Entry(side, show="•", relief="flat")
+        self.pw2.pack(fill="x", ipady=8, pady=(5, 12))
+        tk.Label(side, text="导出位置", bg=d["panel"], fg=d["muted"]).pack(anchor="w")
+        self.out_label = tk.Label(side, text="跟源图同目录", anchor="w", wraplength=255,
+                                  justify="left", bg=d["panel"], fg=d["muted"])
+        self.out_label._theme_role = "muted"
+        self.out_label.pack(fill="x", pady=(5, 5))
+        row = tk.Frame(side, bg=d["panel"])
+        row.pack(fill="x")
+        tk.Button(row, text="更改目录", command=self.pick_out_dir).pack(side="left")
+        tk.Button(row, text="跟源图", command=self.reset_out_dir).pack(side="left", padx=5)
+        self.mk_sub = tk.BooleanVar(value=True)
+        tk.Checkbutton(side, text="每张图单独建子文件夹", variable=self.mk_sub,
+                       bg=d["panel"], fg=d["text"], bd=0).pack(anchor="w", pady=10)
 
     def _build_open(self, root):
-        bar = tk.Frame(root, bg="#15161a")
-        bar.pack(fill="x", pady=(8, 4))
-        tk.Button(bar, text="选择封存图", command=self.pick_sealed,
-                  bg="#2b3a55", fg="#e8e8ee", relief="flat",
-                  padx=14, pady=6).pack(side="left")
-        tk.Button(bar, text="指定 .key（可选）", command=self.pick_key,
-                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
-                  padx=12, pady=6).pack(side="left", padx=8)
-        self.key_label = tk.Label(bar, text="未指定", bg="#15161a",
-                                  fg="#6c6c7a")
-        self.key_label.pack(side="left")
-        tk.Button(bar, text="批量解锁…", command=self.do_batch_unseal,
-                  bg="#2a2b31", fg="#c8c8d0", relief="flat",
-                  padx=12, pady=6).pack(side="right")
-
-        foot = tk.Frame(root, bg="#15161a")
-        foot.pack(fill="x", pady=6)
-        tk.Label(foot, text="已存", bg="#15161a", fg="#9a9aa8").pack(side="left")
-        self.open_pw_sel = ttk.Combobox(foot, width=12, state="readonly",
-                                        values=[])
-        self.open_pw_sel.pack(side="left", padx=(4, 10), ipady=1)
-        self.open_pw_sel.bind("<<ComboboxSelected>>", self.on_open_pw_pick)
-        tk.Label(foot, text="密码", bg="#15161a", fg="#9a9aa8").pack(side="left")
-        self.pw_open = tk.Entry(foot, show="•", width=24, bg="#22232b",
-                                fg="#e8e8ee", insertbackground="#e8e8ee",
-                                relief="flat", highlightthickness=1,
-                                highlightbackground="#3f4150",
-                                highlightcolor="#6a8ec8")
-        self.pw_open.pack(side="left", padx=6, ipady=4)
-        tk.Button(foot, text="解锁", command=self.do_unseal,
-                  bg="#3a5a8c", fg="#ffffff", relief="flat",
-                  padx=22, pady=6).pack(side="left", padx=10)
-
-        self.open_canvas = tk.Canvas(root, bg="#0e0f12",
-                                     highlightthickness=0)
-        self.open_canvas.pack(fill="both", expand=True, pady=6)
-        self.open_photo = None
-        self.open_img = None
-        self.open_path = None
-        self.open_key = None
+        d = th.derive(self.theme)
+        shell = tk.Frame(root, width=302, bg=d["panel"])
+        shell._theme_role = "card"
+        shell.pack(side="right", fill="y", padx=(18, 0))
+        shell.pack_propagate(False)
+        GlassButton(shell, "解锁并保存", self.do_unseal, d, width=260, height=46,
+                    kind="primary").pack(side="bottom", fill="x", padx=16, pady=16)
+        settings = ScrollPanel(shell, self, d)
+        settings.pack(fill="both", expand=True)
+        side = settings.content
+        editor = tk.Frame(root, bg=d["bg"])
+        editor.pack(side="left", fill="both", expand=True)
+        bar = tk.Frame(editor, bg=d["bg"])
+        bar.pack(fill="x", pady=(0, 12))
+        GlassButton(bar, "选择封存图", self.pick_sealed, d, width=130, height=40).pack(side="left")
+        GlassButton(bar, "批量解锁", self.do_batch_unseal, d, width=118, height=40).pack(side="right")
+        self.open_canvas = tk.Canvas(editor, bg=d["bg"], highlightthickness=0)
+        self.open_canvas.pack(fill="both", expand=True)
+        self.open_photo = self.open_img = self.open_path = self.open_key = None
         self.open_canvas.bind("<Configure>", lambda e: self._redraw_open())
-
-        self.open_hint = tk.Label(
-            root, bg="#15161a", fg="#6c6c7a", anchor="w", justify="left",
-            text="把封存图拖进来（连同 .key 一起拖也行），输密码 → 解锁。\n"
-                 "图片被压过、内嵌块丢了也没关系：同目录的 .key 会自动接上。")
-        self.open_hint.pack(fill="x", pady=(0, 6))
-
+        self.open_canvas.bind("<Button-1>", lambda e: self.pick_sealed() if self.open_img is None else None)
+        self.open_hint = tk.Label(editor, text="拖入封存图和可选的 .key 文件", bg=d["bg"],
+                                  fg=d["muted"], anchor="w", justify="left", wraplength=600)
+        self.open_hint._theme_role = "muted"
+        self.open_hint.pack(fill="x", pady=(12, 0))
+        tk.Label(side, text="解锁设置", font=("Microsoft YaHei UI", 15, "bold"),
+                 bg=d["panel"], fg=d["text"]).pack(anchor="w", pady=(0, 18))
+        tk.Label(side, text="已存密码", bg=d["panel"], fg=d["muted"]).pack(anchor="w")
+        row = tk.Frame(side, bg=d["panel"])
+        row.pack(fill="x", pady=(6, 16))
+        self.open_pw_sel = ttk.Combobox(row, width=8, state="readonly", values=[])
+        self.open_pw_sel.pack(side="left", fill="x", expand=True)
+        self.open_pw_sel.bind("<<ComboboxSelected>>", self.on_open_pw_pick)
+        tk.Button(row, text="保存", command=self.on_open_pw_store).pack(side="left", padx=(5, 2))
+        tk.Button(row, text="删除", command=lambda: self.delete_password(self.open_pw_sel)).pack(side="left")
+        tk.Label(side, text="密码", bg=d["panel"], fg=d["muted"]).pack(anchor="w")
+        self.pw_open = tk.Entry(side, show="•", relief="flat")
+        self.pw_open.pack(fill="x", ipady=8, pady=(6, 18))
+        tk.Label(side, text="配套密钥文件", bg=d["panel"], fg=d["muted"]).pack(anchor="w")
+        tk.Button(side, text="选择 .key（可选）", command=self.pick_key).pack(fill="x", pady=(6, 8))
+        self.key_label = tk.Label(side, text="未指定", bg=d["panel"], fg=d["muted"],
+                                  wraplength=250, justify="left")
+        self.key_label._theme_role = "muted"
+        self.key_label.pack(anchor="w")
         if DND_OK:
             for w in (self.open_canvas, self.open_hint):
                 w.drop_target_register(DND_FILES)
@@ -1300,64 +1203,74 @@ class App(_BaseTk):
         self.pw_open.insert(0, pw)
 
     def on_pw_store(self):
-        pw = self.pw1.get()
-        if len(pw) < 6:
-            messagebox.showwarning(
-                APP_TITLE, "先在「密码」框里输好一个至少 6 位的密码，再点保存")
+        password = self.pw1.get()
+        if self.pw2.get() and self.pw2.get() != password:
+            messagebox.showwarning("保存密码", "两次输入不一致，请先确认密码。", parent=self)
             return
-        if self.pw2.get() and self.pw2.get() != pw:
-            messagebox.showwarning(APP_TITLE, "两次输入不一致，先改成一致再存")
-            return
+        self.save_password(password, self.pw_sel)
+
+    def on_open_pw_store(self):
+        self.save_password(self.pw_open.get(), self.open_pw_sel)
+
+    def save_password(self, password, selector):
+        if not password:
+            messagebox.showwarning("保存密码", "先输入要保存的密码。", parent=self)
+            return False
         name = simpledialog.askstring(
-            "保存密码", "给这个密码起个名字（比如「日常」「发布用」）：",
-            parent=self)
-        if not name:
-            return
+            "保存到密码簿", "为这个密码填写一个名称",
+            initialvalue=selector.get(), parent=self)
+        if name is None:
+            return False
         name = name.strip()[:24]
         if not name:
-            return
+            messagebox.showwarning("保存密码", "名称不能为空。", parent=self)
+            return False
+        previous = self._pw_lookup(name)
+        if previous is not None and not messagebox.askyesno(
+                "替换已存密码", "「%s」已存在，替换为当前密码？" % name,
+                parent=self, default="no"):
+            return False
         try:
-            pwdb_save(name, pw)
-        except Exception as ex:
-            messagebox.showerror(
-                APP_TITLE,
-                "保存失败：\n%s\n\n尝试的位置：\n%s\n\n"
-                "如果装了 360 / 火绒这类安全软件，把 ImgSeal.exe 加进信任区后重试。"
-                % (ex, pwdb_path()))
-            return
+            self.pwdb_save(name, password)
+        except Exception as error:
+            messagebox.showerror("保存失败", str(error), parent=self)
+            return False
         self.refresh_pw_sels()
-        sel = getattr(self, "pw_sel", None)
-        if sel is not None:
-            sel.set(name)
+        selector.set(name)
         messagebox.showinfo(
-            APP_TITLE,
-            "已保存「%s」。\n\n下次直接从「已存」下拉里选，不用再输。" % name)
+            "密码已保存", "「%s」已加入密码簿，可在图片和视频的加密、解密页选择。" % name,
+            parent=self)
+        return True
 
     def on_pw_delete(self):
-        sel = getattr(self, "pw_sel", None)
-        name = sel.get() if sel is not None else ""
+        self.delete_password(self.pw_sel)
+
+    def delete_password(self, selector):
+        name = selector.get()
         if not name:
-            messagebox.showinfo(APP_TITLE, "先在「已存」下拉里选中要删的那条")
-            return
-        if not messagebox.askyesno(APP_TITLE, "删除已保存的「%s」？" % name):
-            return
+            messagebox.showinfo("密码簿", "先选择要删除的密码。", parent=self)
+            return False
+        if not messagebox.askyesno("删除已存密码", "从密码簿删除「%s」？" % name,
+                                  parent=self, default="no"):
+            return False
         try:
-            pwdb_delete(name)
-        except Exception as ex:
-            messagebox.showerror(APP_TITLE, "删除失败：\n%s" % ex)
-            return
+            self.pwdb_delete(name)
+        except Exception as error:
+            messagebox.showerror("删除失败", str(error), parent=self)
+            return False
         self.refresh_pw_sels()
+        return True
 
     def pick_out_dir(self):
         d = filedialog.askdirectory(title="封存图导出到哪个文件夹？")
         if not d:
             return
         self.out_dir = d
-        self.out_label.config(text=d, fg="#8fb3e8")
+        self.out_label.config(text=d, fg=th.derive(self.theme)["muted"])
 
     def reset_out_dir(self):
         self.out_dir = None
-        self.out_label.config(text="（跟源图同目录）", fg="#6c6c7a")
+        self.out_label.config(text="跟源图同目录", fg=th.derive(self.theme)["muted"])
 
     def _resolve_out_dir(self, src_path):
         """决定这一次往哪写。
@@ -1381,12 +1294,10 @@ class App(_BaseTk):
     def redraw(self):
         c = self.canvas
         c.delete("all")
+        paint_surface(c, self)
         if self.img is None:
-            c.create_text(max(c.winfo_width(), 2) // 2,
-                          max(c.winfo_height(), 2) // 2,
-                          text="点左上「打开图片」开始",
-                          fill="#3f4150",
-                          font=("Microsoft YaHei UI", 15))
+            empty_preview(c, self, "选择一张图片",
+                          "拖入图片，或点击这里打开　·　支持多处框选")
             return
         self.scale, self.ox, self.oy = self._fit(self.img, c)
         w = int(self.img.width * self.scale)
@@ -1398,11 +1309,11 @@ class App(_BaseTk):
             c.create_rectangle(
                 self.ox + x1 * self.scale, self.oy + y1 * self.scale,
                 self.ox + x2 * self.scale, self.oy + y2 * self.scale,
-                outline="#ff5566", width=2)
+                outline=th.derive(self.theme)["selection"], width=2)
             c.create_text(
                 self.ox + x1 * self.scale + 6,
                 self.oy + y1 * self.scale + 10,
-                text=str(i + 1), fill="#ff8899", anchor="w",
+                text=str(i + 1), fill=th.derive(self.theme)["selection"], anchor="w",
                 font=("Segoe UI", 11, "bold"))
         self._status()
 
@@ -1420,6 +1331,7 @@ class App(_BaseTk):
 
     def on_down(self, e):
         if self.img is None:
+            self.pick_image()
             return
         self.drag = (e.x, e.y)
 
@@ -1430,7 +1342,7 @@ class App(_BaseTk):
         if self.preview_id:
             self.canvas.delete(self.preview_id)
         self.preview_id = self.canvas.create_rectangle(
-            x0, y0, e.x, e.y, outline="#ffd166", width=2, dash=(4, 3))
+            x0, y0, e.x, e.y, outline=th.derive(self.theme)["selection"], width=2, dash=(4, 3))
 
     def on_up(self, e):
         if self.drag is None:
@@ -1604,7 +1516,9 @@ class App(_BaseTk):
     def _redraw_open(self):
         c = self.open_canvas
         c.delete("all")
+        paint_surface(c, self)
         if self.open_img is None:
+            empty_preview(c, self, "打开一张封存图", "选择图片并输入密码，恢复隐藏的内容")
             return
         cw = max(c.winfo_width(), 2)
         ch = max(c.winfo_height(), 2)
@@ -1623,7 +1537,7 @@ class App(_BaseTk):
         if not p:
             return
         self.open_key = p
-        self.key_label.config(text=os.path.basename(p), fg="#8fb3e8")
+        self.key_label.config(text=os.path.basename(p), fg=th.derive(self.theme)["muted"])
 
     def do_unseal(self):
         if self.open_path is None:
@@ -1790,7 +1704,7 @@ class App(_BaseTk):
             ext = os.path.splitext(p)[1].lower()
             if ext == ".key":
                 self.open_key = p
-                self.key_label.config(text=os.path.basename(p), fg="#8fb3e8")
+                self.key_label.config(text=os.path.basename(p), fg=th.derive(self.theme)["muted"])
                 got_key = True
             elif ext in exts:
                 try:

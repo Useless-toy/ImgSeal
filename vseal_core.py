@@ -221,7 +221,7 @@ def read_header(path):
     return h
 
 
-def unseal_video(path, password, out_dir=None, progress=None):
+def unseal_video(path, password, out_dir=None, progress=None, out_path=None):
     with open(path, "rb") as f:
         magic = f.read(8)
         if magic != MAGIC:
@@ -241,10 +241,13 @@ def unseal_video(path, password, out_dir=None, progress=None):
         dec = Cipher(algorithms.AES(key), modes.GCM(nonce, tag)).decryptor()
         dec.authenticate_additional_data(struct.pack(">I", hlen) + hb)
 
-        if out_dir is None:
-            out_dir = tempfile.mkdtemp(prefix="vidseal_")
-        os.makedirs(out_dir, exist_ok=True)
-        out_path = os.path.join(out_dir, header.get("name") or "video.mp4")
+        if out_path:
+            os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        else:
+            if out_dir is None:
+                out_dir = tempfile.mkdtemp(prefix="vidseal_")
+            os.makedirs(out_dir, exist_ok=True)
+            out_path = os.path.join(out_dir, header.get("name") or "video.mp4")
 
         total = data_end - data_start
         done = 0

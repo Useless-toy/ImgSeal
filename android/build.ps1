@@ -27,8 +27,8 @@ param(
     [string]$Platform = 'android-29',
     [string]$MinSdk = '29',
     [string]$TargetSdk = '29',
-    [int]$VerCode = 1,
-    [string]$VerName = '1.0',
+    [int]$VerCode = 28,
+    [string]$VerName = '2.2.3',
     [string]$ApkName = ''
 )
 

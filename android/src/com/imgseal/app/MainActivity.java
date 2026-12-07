@@ -1,10 +1,8 @@
 package com.imgseal.app;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ContentValues;
-import android.content.DialogInterface;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -31,6 +29,7 @@ import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
@@ -53,6 +52,13 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_VSEAL = 1006;
 
     private static final int STRENGTH = 16;
+    private static final int REQ_WALLPAPER = 1070;
+    private ThemeConfig theme;
+    private GlassDialogs dialogs;
+    private PasswordBook passwords;
+    private ThemeEditor themeEditor;
+    private ThemeBackdrop backdrop;
+    private LinearLayout rootView;
 
     /* 页签 */
     private LinearLayout pageSeal, pageOpen;
@@ -100,33 +106,97 @@ public class MainActivity extends Activity {
     private boolean sealMode = true;
     private Uri vidUri;
     private VidSealer.Header vidHeader;
+    private int incomingRequest = 0, videoRequest = 0;
+    private boolean videoUnlockBusy = false;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        theme = ThemeConfig.load(this);
+        dialogs=new GlassDialogs(this,theme);passwords=new PasswordBook(this,dialogs);
         setContentView(buildUi());
+        applyTheme(theme);
         switchTab(true);
         switchKind(false);
         refreshButtons();
+        handleIncoming(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncoming(intent);
+    }
+
+    private void handleIncoming(Intent intent) {
+        if (!IncomingFile.accepts(intent)) return;
+        if (videoUnlockBusy) {
+            dialogs.builder().setTitle("视频正在解密")
+                    .setMessage("请等待当前视频解密完成，再从 QQ 打开下一个文件。")
+                    .setPositiveButton("好", null).show();
+            return;
+        }
+        final int request = ++incomingRequest;
+        final Uri uri;
+        try { uri = IncomingFile.uri(intent); }
+        catch (Exception e) { incomingError(e); return; }
+        new Thread(() -> {
+            try {
+                final int kind = IncomingFile.kind(getContentResolver(), uri);
+                ui.post(() -> {
+                    if (request != incomingRequest || isFinishing() || isDestroyed()) return;
+                    if (kind == IncomingFile.VIDEO) {
+                        switchKind(true);
+                        loadVideoHeader(uri);
+                    } else {
+                        switchKind(false);
+                        switchTab(false);
+                        new Thread(() -> loadSealed(uri)).start();
+                    }
+                });
+            } catch (Exception e) {
+                ui.post(() -> { if (request == incomingRequest && !isFinishing() && !isDestroyed()) incomingError(e); });
+            }
+        }).start();
+    }
+
+    private void incomingError(Exception e) {
+        String message = e instanceof SecurityException
+                ? "来源应用没有授予文件读取权限，或临时权限已失效。请回到 QQ 文件页，再点“其他应用打开”并选择 ImgSeal。无需进入 Android/data 目录。"
+                : String.valueOf(e.getMessage());
+        dialogs.builder().setTitle("无法打开共享文件").setMessage(message)
+                .setPositiveButton("知道了", null).show();
     }
 
     /* ------------------------------------------------------------------ UI */
 
     private View buildUi() {
         LinearLayout root = new LinearLayout(this);
+        rootView = root;
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#15161a"));
         int pad = dp(14);
         root.setPadding(pad, pad, pad, pad);
 
+        LinearLayout heading = new LinearLayout(this);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(this);
         title.setText("ImgSeal");
+        title.setTag("brand");
         title.setTextColor(Color.parseColor("#e6e8ef"));
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        title.setGravity(Gravity.CENTER);
-        root.addView(title);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        heading.addView(title,new LinearLayout.LayoutParams(0,dp(48),1f));
+        Button appearance = new Button(this); appearance.setText("设置  ☷");
+        appearance.setContentDescription("打开设置、外观与开发人员名单");
+        appearance.setOnClickListener(v -> openThemeEditor());
+        heading.addView(appearance,new LinearLayout.LayoutParams(dp(100),dp(48)));
+        root.addView(heading);
+        TextView subtitle = hint("图片局部加密 · 视频解锁");
+        subtitle.setGravity(Gravity.LEFT);root.addView(subtitle);
 
         // 图片 / 视频 两级切换
         LinearLayout kinds = new LinearLayout(this);
@@ -188,6 +258,8 @@ public class MainActivity extends Activity {
         root.addView(pageVideo, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        sealBtn.setTag("primary");unlockBtn.setTag("primary");vidUnlockBtn.setTag("primary");
+        for(LinearLayout page : new LinearLayout[]{pageSeal,pageOpen,pageGrid,pageFraming,pageVideo}) page.setTag("card");
         return root;
     }
 
@@ -198,8 +270,7 @@ public class MainActivity extends Activity {
         pageFraming.setVisibility(View.GONE);
         pageSeal.setVisibility(seal ? View.VISIBLE : View.GONE);
         pageOpen.setVisibility(seal ? View.GONE : View.VISIBLE);
-        tabSeal.setEnabled(!seal);
-        tabOpen.setEnabled(seal);
+        refreshSegments();
     }
 
     private void switchKind(boolean video) {
@@ -215,8 +286,7 @@ public class MainActivity extends Activity {
             pageVideo.setVisibility(View.GONE);
             switchTab(sealMode);
         }
-        tabImgKind.setEnabled(video);
-        tabVidKind.setEnabled(!video);
+        refreshSegments();
     }
 
     private void showPage(int which) {
@@ -274,6 +344,7 @@ public class MainActivity extends Activity {
 
         pwSeal = passwordField("密码（加密用）");
         p.addView(pwSeal);
+        p.addView(passwords.bar(pwSeal));
 
         sealBtn = new Button(this);
         sealBtn.setText("封存并保存");
@@ -438,6 +509,7 @@ public class MainActivity extends Activity {
 
         pwOpen = passwordField("密码");
         p.addView(pwOpen);
+        p.addView(passwords.bar(pwOpen));
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
@@ -489,7 +561,34 @@ public class MainActivity extends Activity {
         e.setHintTextColor(Color.parseColor("#6a6f80"));
         e.setBackgroundColor(Color.parseColor("#22232b"));
         e.setPadding(dp(12), dp(8), dp(12), dp(8));
+        if(theme!=null)ThemeSkin.style(e,theme);
         return e;
+    }
+
+    private void openThemeEditor() {
+        themeEditor=new ThemeEditor(this,theme,new ThemeEditor.Host(){
+            public void preview(ThemeConfig t){applyTheme(t);}
+            public void chooseWallpaper(){
+                Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType("image/*");
+                startActivityForResult(i,REQ_WALLPAPER);
+            }
+        });
+        themeEditor.show();
+    }
+
+    private void applyTheme(ThemeConfig value) {
+        theme=value.copy();
+        if(backdrop==null)backdrop=new ThemeBackdrop(theme);else backdrop.update(theme);
+        rootView.setBackground(backdrop);ThemeSkin.style(rootView,theme);
+        dialogs.apply(theme);
+        getWindow().setStatusBarColor(theme.top);getWindow().setNavigationBarColor(theme.top);
+        refreshSegments();
+    }
+
+    private void refreshSegments() {
+        if(theme==null || tabSeal==null)return;
+        ThemeSkin.segment(tabImgKind,!videoMode,theme);ThemeSkin.segment(tabVidKind,videoMode,theme);
+        ThemeSkin.segment(tabSeal,sealMode,theme);ThemeSkin.segment(tabOpen,!sealMode,theme);
     }
 
     private int dp(int v) {
@@ -578,6 +677,7 @@ public class MainActivity extends Activity {
             }
         }).start();
 
+        ThemeSkin.style(cell,theme);
         return cell;
     }
 
@@ -645,19 +745,7 @@ public class MainActivity extends Activity {
             toast("还没有任何一张画了框");
             return;
         }
-        final EditText et = passwordField("密码（这批统一用这个）");
-        new AlertDialog.Builder(this)
-                .setTitle("封存 " + todo.size() + " 张")
-                .setView(et)
-                .setPositiveButton("开始", new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int w) {
-                        String pw = et.getText().toString();
-                        if (pw.isEmpty()) { toast("密码不能为空"); return; }
-                        runBatchSeal(todo, pw);
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        passwords.prompt("封存 " + todo.size() + " 张","密码（这批统一用这个）",pw -> runBatchSeal(todo,pw));
     }
 
     private void runBatchSeal(final List<Integer> todo, final String pw) {
@@ -688,7 +776,7 @@ public class MainActivity extends Activity {
                 final int fok = ok, ffail = fail;
                 ui.post(new Runnable() {
                     public void run() {
-                        new AlertDialog.Builder(MainActivity.this)
+                        dialogs.builder()
                                 .setTitle("批量封存完成")
                                 .setMessage("成功 " + fok + " 张\n失败 " + ffail + " 张\n\n"
                                         + "已存到 相册/Pictures/ImgSeal/"
@@ -775,6 +863,13 @@ public class MainActivity extends Activity {
         });
         p.addView(pick);
 
+        Button qqHelp = new Button(this);
+        qqHelp.setText("从 QQ 打开文件 · 操作说明");
+        qqHelp.setOnClickListener(v -> dialogs.builder().setTitle("从 QQ 直接解密")
+                .setMessage("1. 在 QQ 中下载并打开收到的 .vseal 文件。\n\n2. 点击“其他应用打开”，选择 ImgSeal。\n\n3. 进入本页后输入密码，或选择已存密码，点“解密并播放”。\n\nQQ 会临时授权这个文件，无需移动文件或进入 Android/data。也支持将封存 PNG 原文件交给 ImgSeal。若权限失效，请从 QQ 重新打开。")
+                .setPositiveButton("明白了", null).show());
+        p.addView(qqHelp);
+
         vidCover = new ImageView(this);
         vidCover.setScaleType(ImageView.ScaleType.FIT_CENTER);
         vidCover.setBackgroundColor(Color.parseColor("#0f1014"));
@@ -787,35 +882,11 @@ public class MainActivity extends Activity {
         vidPw = passwordField("密码");
         p.addView(vidPw);
 
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setPadding(0, dp(8), 0, 0);
-
-        Button saved = new Button(this);
-        saved.setText("已存");
-        saved.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { pickSavedPw(); }
-        });
-        bar.addView(saved, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        Button store = new Button(this);
-        store.setText("存密码");
-        store.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { storePw(); }
-        });
-        bar.addView(store, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
+        p.addView(passwords.bar(vidPw));
         vidUnlockBtn = new Button(this);
         vidUnlockBtn.setText("解密并播放");
-        vidUnlockBtn.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { doVideoUnlock(); }
-        });
-        bar.addView(vidUnlockBtn, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        p.addView(bar);
+        vidUnlockBtn.setOnClickListener(v -> doVideoUnlock());
+        p.addView(vidUnlockBtn);
         p.setVisibility(View.GONE);
         return p;
     }
@@ -828,14 +899,22 @@ public class MainActivity extends Activity {
     }
 
     private void loadVideoHeader(final Uri uri) {
+        final int request = ++videoRequest;
+        vidUri = null;
+        vidHeader = null;
+        vidCover.setImageDrawable(null);
+        vidUnlockBtn.setEnabled(false);
+        vidStatus.setText("正在读取封存视频…");
         new Thread(new Runnable() {
             public void run() {
                 try {
                     final VidSealer.Header h = VidSealer.readHeader(getContentResolver(), uri);
                     ui.post(new Runnable() {
                         public void run() {
+                            if (request != videoRequest || isFinishing() || isDestroyed()) return;
                             vidUri = uri;
                             vidHeader = h;
+                            vidUnlockBtn.setEnabled(true);
                             vidStatus.setText(h.name + "   "
                                     + String.format("%.1f", h.dur) + "s   "
                                     + h.w + "x" + h.h + "   密码解锁后播放");
@@ -845,7 +924,11 @@ public class MainActivity extends Activity {
                     });
                 } catch (final Exception e) {
                     ui.post(new Runnable() {
-                        public void run() { toast("打不开：" + e.getMessage()); }
+                        public void run() {
+                            if (request != videoRequest || isFinishing() || isDestroyed()) return;
+                            vidStatus.setText("文件读取失败，请重新打开");
+                            incomingError(e);
+                        }
                     });
                 }
             }
@@ -853,19 +936,24 @@ public class MainActivity extends Activity {
     }
 
     private void doVideoUnlock() {
-        if (vidUri == null) { toast("先选一个 .vseal 文件"); return; }
+        if (videoUnlockBusy) return;
+        if (vidUri == null || vidHeader == null) { toast("先选一个 .vseal 文件"); return; }
+        final Uri source = vidUri;
         final String pw = vidPw.getText().toString();
         if (pw.isEmpty()) { toast("输入密码"); return; }
         vidUnlockBtn.setEnabled(false);
+        videoUnlockBusy = true;
         vidStatus.setText("正在解密…");
         new Thread(new Runnable() {
             public void run() {
                 try {
-                    final File out = VidSealer.unseal(MainActivity.this, vidUri, pw);
+                    final File out = VidSealer.unseal(MainActivity.this, source, pw);
                     ui.post(new Runnable() {
                         public void run() {
                             vidUnlockBtn.setEnabled(true);
+                            videoUnlockBusy = false;
                             vidStatus.setText("已解密：" + out.getName());
+                            saveVideoToAlbum(out, out.getName());
                             playVideo(out);
                         }
                     });
@@ -874,6 +962,7 @@ public class MainActivity extends Activity {
                     ui.post(new Runnable() {
                         public void run() {
                             vidUnlockBtn.setEnabled(true);
+                            videoUnlockBusy = false;
                             vidStatus.setText("解密失败");
                             String msg = (e instanceof SecurityException)
                                     ? e.getMessage() : ("解密失败：" + e.getMessage());
@@ -883,6 +972,30 @@ public class MainActivity extends Activity {
                 }
             }
         }).start();
+    }
+
+    private void saveVideoToAlbum(File src, String name) {
+        InputStream is = null;
+        OutputStream os = null;
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Video.Media.DISPLAY_NAME, name);
+            cv.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+            cv.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/ImgSeal");
+            Uri uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) { toast("相册写入被拒绝"); return; }
+            is = new FileInputStream(src);
+            os = getContentResolver().openOutputStream(uri);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+            toast("已保存到相册 Movies/ImgSeal/" + name);
+        } catch (Exception e) {
+            toast("保存到相册失败：" + e.getMessage());
+        } finally {
+            try { if (is != null) is.close(); } catch (Exception ignored) {}
+            try { if (os != null) os.close(); } catch (Exception ignored) {}
+        }
     }
 
     private void playVideo(File f) {
@@ -897,45 +1010,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void pickSavedPw() {
-        final String[] names = PwStore.names(this);
-        if (names.length == 0) { toast("还没有保存过密码"); return; }
-        new AlertDialog.Builder(this)
-                .setTitle("选一个已存密码")
-                .setItems(names, new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int w) {
-                        String pw = PwStore.get(MainActivity.this, names[w]);
-                        if (pw != null) vidPw.setText(pw);
-                    }
-                })
-                .show();
-    }
-
-    private void storePw() {
-        final String pw = vidPw.getText().toString();
-        if (pw.length() < 4) { toast("先在密码框输好至少 4 位"); return; }
-        final EditText nameInput = new EditText(this);
-        nameInput.setHint("给这个密码起个名字");
-        new AlertDialog.Builder(this)
-                .setTitle("保存密码")
-                .setView(nameInput)
-                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int w) {
-                        String n = nameInput.getText().toString().trim();
-                        if (n.isEmpty()) n = "密码" + (PwStore.names(MainActivity.this).length + 1);
-                        if (n.length() > 24) n = n.substring(0, 24);
-                        try {
-                            PwStore.save(MainActivity.this, n, pw);
-                            toast("已保存「" + n + "」");
-                        } catch (Exception e) {
-                            toast("保存失败：" + e.getMessage());
-                        }
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
     private void pickKey() {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -946,6 +1020,27 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if(req==REQ_WALLPAPER) {
+            if(res==RESULT_OK && data!=null && data.getData()!=null && themeEditor!=null) {
+                final Uri uri=data.getData();
+                new Thread(() -> {
+                    File copy=new File(getFilesDir(),"wallpaper-"+System.nanoTime()+".img");
+                    try {
+                        try(InputStream check=getContentResolver().openInputStream(uri)) {
+                            BitmapFactory.Options o=new BitmapFactory.Options();o.inJustDecodeBounds=true;
+                            BitmapFactory.decodeStream(check,null,o);
+                            if(o.outWidth<=0 || o.outHeight<=0)throw new Exception("不是可读取的图片");
+                        }
+                        try(InputStream in=getContentResolver().openInputStream(uri);OutputStream out=new java.io.FileOutputStream(copy)) {
+                            byte[] buf=new byte[65536];int n;long total=0;
+                            while((n=in.read(buf))!=-1){total+=n;if(total>40*1024*1024)throw new Exception("壁纸请小于 40 MB");out.write(buf,0,n);}
+                        }
+                        ui.post(() -> {if(themeEditor!=null)themeEditor.wallpaper(copy);else copy.delete();});
+                    }catch(Exception e){copy.delete();ui.post(() -> toast("壁纸读取失败："+e.getMessage()));}
+                }).start();
+            }
+            return;
+        }
         if (res != RESULT_OK || data == null) return;
 
         if (req == REQ_PICK_SEAL_BATCH) {
@@ -1042,7 +1137,7 @@ public class MainActivity extends Activity {
                             + "\n\n文件里已含密文，用「文件」方式发出去，对方输密码就能看。";
                     ui.post(new Runnable() {
                         public void run() {
-                            new AlertDialog.Builder(MainActivity.this)
+                            dialogs.builder()
                                     .setTitle("封存完成")
                                     .setMessage(msg)
                                     .setPositiveButton("好", null)
@@ -1152,19 +1247,7 @@ public class MainActivity extends Activity {
     /* ----------------------------------------------------------- 批量解密 */
 
     private void askBatchPassword(final List<Uri> uris) {
-        final EditText input = passwordField("批量密码（所有图用同一个）");
-        new AlertDialog.Builder(this)
-                .setTitle("批量解密 " + uris.size() + " 张")
-                .setView(input)
-                .setPositiveButton("开始", new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int w) {
-                        String pw = input.getText().toString();
-                        if (pw.length() == 0) { toast("密码不能为空"); return; }
-                        runBatch(uris, pw);
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        passwords.prompt("批量解密 " + uris.size() + " 张","批量密码（所有图用同一个）",pw -> runBatch(uris,pw));
     }
 
     private void runBatch(final List<Uri> uris, final String pw) {
@@ -1221,7 +1304,7 @@ public class MainActivity extends Activity {
                             sb.append("\n\n缺密文的图没有内嵌数据，可能是被平台压缩过。")
                               .append("需要它们的话，用单张解锁 + 「选 .KEY」。");
                         }
-                        new AlertDialog.Builder(MainActivity.this)
+                        dialogs.builder()
                                 .setTitle("批量解密完成")
                                 .setMessage(sb.toString())
                                 .setPositiveButton("好", null)
