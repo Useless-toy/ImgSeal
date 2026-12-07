@@ -58,7 +58,7 @@ except Exception:          # 没装、或 tkdnd 在当前平台加载失败
     DND_OK = False
 
 
-APP_TITLE = "ImgSeal · 图片局部加密"
+APP_TITLE = "ImgSeal · 图片 / 视频加密"
 CHUNK_KEY = "imgseal"
 MAGIC = b"IMGSEAL1"
 PBKDF2_ROUNDS = 200_000
@@ -66,6 +66,9 @@ PBKDF2_ROUNDS = 200_000
 MODE_MOSAIC = "mosaic"
 MODE_BLUR = "blur"
 MODE_SOLID = "solid"
+
+# 视频页（整段加密 + 打码封面）
+from vseal_panel import VideoPanel  # noqa: E402
 
 
 # ───────────────────────────── 加密核心 ─────────────────────────────
@@ -754,7 +757,33 @@ class App(_BaseTk):
 
     # ── 布局 ──
     def _build_ui(self):
-        nb = ttk.Notebook(self)
+        # 顶部：图片 / 视频 两个模式按钮
+        top = tk.Frame(self, bg="#15161a")
+        top.pack(fill="x", padx=14, pady=(10, 0))
+        self.var_kind = tk.StringVar(value="image")
+        self.btn_img = tk.Radiobutton(
+            top, text="  图片加密  ", value="image", variable=self.var_kind,
+            indicatoron=False, command=self.switch_kind, bg="#2b3a55", fg="#e8e8ee",
+            selectcolor="#2b3a55", activebackground="#2b3a55", activeforeground="#ffffff",
+            relief="flat", bd=0, padx=12, pady=5, cursor="hand2")
+        self.btn_img.pack(side="left")
+        self.btn_vid = tk.Radiobutton(
+            top, text="  视频加密  ", value="video", variable=self.var_kind,
+            indicatoron=False, command=self.switch_kind, bg="#22232b", fg="#c8c8d0",
+            selectcolor="#2b3a55", activebackground="#2b3a55", activeforeground="#ffffff",
+            relief="flat", bd=0, padx=12, pady=5, cursor="hand2")
+        self.btn_vid.pack(side="left", padx=6)
+        self.btn_img.configure(command=self.switch_kind)
+        self.btn_vid.configure(command=self.switch_kind)
+
+        self.body = tk.Frame(self, bg="#15161a")
+        self.body.pack(fill="both", expand=True)
+
+        self.img_frame = tk.Frame(self.body, bg="#15161a")
+        self.img_frame.pack(fill="both", expand=True)
+        self.vid_frame = None
+
+        nb = ttk.Notebook(self.img_frame)
         nb.pack(fill="both", expand=True, padx=10, pady=10)
         self.seal_tab = tk.Frame(nb, bg="#15161a")
         self.open_tab = tk.Frame(nb, bg="#15161a")
@@ -762,6 +791,18 @@ class App(_BaseTk):
         nb.add(self.open_tab, text="  解锁  ")
         self._build_seal(self.seal_tab)
         self._build_open(self.open_tab)
+
+    def switch_kind(self):
+        if self.var_kind.get() == "image":
+            if self.vid_frame is not None:
+                self.vid_frame.pack_forget()
+            self.img_frame.pack(fill="both", expand=True)
+        else:
+            self.img_frame.pack_forget()
+            if self.vid_frame is None:
+                self.vid_frame = VideoPanel(self.body, self)
+            self.vid_frame.pack(fill="both", expand=True)
+            self.refresh_pw_sels()
 
     def _build_seal(self, root):
         bar = tk.Frame(root, bg="#15161a")
@@ -962,7 +1003,20 @@ class App(_BaseTk):
             w = getattr(self, attr, None)
             if w is not None:
                 out.append(w)
+        vf = getattr(self, "vid_frame", None)
+        if vf is not None:
+            out.append(vf.pw_sel)
         return out
+
+    # 视频页借用同一套密码库
+    def pwdb_load(self):
+        return pwdb_load()
+
+    def pwdb_save(self, name, pw):
+        return pwdb_save(name, pw)
+
+    def pwdb_delete(self, name):
+        return pwdb_delete(name)
 
     def refresh_pw_sels(self):
         try:
@@ -1559,6 +1613,17 @@ def enable_dpi_awareness():
 def main():
     enable_dpi_awareness()
     app = App()
+
+    def _on_close():
+        vf = getattr(app, "vid_frame", None)
+        if vf is not None:
+            try:
+                vf.cleanup()
+            except Exception:
+                pass
+        app.destroy()
+
+    app.protocol("WM_DELETE_WINDOW", _on_close)
     app.mainloop()
 
 

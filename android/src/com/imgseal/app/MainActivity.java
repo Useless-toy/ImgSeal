@@ -30,6 +30,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
@@ -49,6 +50,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SEAL_SRC = 1003;
     private static final int REQ_PICK_BATCH = 1004;
     private static final int REQ_PICK_SEAL_BATCH = 1005;
+    private static final int REQ_PICK_VSEAL = 1006;
 
     private static final int STRENGTH = 16;
 
@@ -86,6 +88,19 @@ public class MainActivity extends Activity {
     private Bitmap maskedBmp;
     private Bitmap resultBmp;
 
+    /* 视频页（只做解密 + 存密码） */
+    private LinearLayout pageVideo;
+    private LinearLayout kindRow;
+    private LinearLayout tabRow;
+    private TextView vidStatus;
+    private ImageView vidCover;
+    private EditText vidPw;
+    private Button vidUnlockBtn, tabImgKind, tabVidKind;
+    private boolean videoMode = false;
+    private boolean sealMode = true;
+    private Uri vidUri;
+    private VidSealer.Header vidHeader;
+
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     @Override
@@ -93,6 +108,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(buildUi());
         switchTab(true);
+        switchKind(false);
         refreshButtons();
     }
 
@@ -112,9 +128,31 @@ public class MainActivity extends Activity {
         title.setGravity(Gravity.CENTER);
         root.addView(title);
 
+        // 图片 / 视频 两级切换
+        LinearLayout kinds = new LinearLayout(this);
+        kinds.setOrientation(LinearLayout.HORIZONTAL);
+        kinds.setPadding(0, dp(6), 0, 0);
+        kindRow = kinds;
+        tabImgKind = new Button(this);
+        tabImgKind.setText("图片");
+        tabImgKind.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { switchKind(false); }
+        });
+        kinds.addView(tabImgKind, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        tabVidKind = new Button(this);
+        tabVidKind.setText("视频");
+        tabVidKind.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { switchKind(true); }
+        });
+        kinds.addView(tabVidKind, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(kinds);
+
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
         tabs.setPadding(0, dp(8), 0, dp(8));
+        tabRow = tabs;
 
         tabSeal = new Button(this);
         tabSeal.setText("加密");
@@ -138,6 +176,7 @@ public class MainActivity extends Activity {
         pageOpen = buildOpenPage();
         pageGrid = buildGridPage();
         pageFraming = buildFramingPage();
+        pageVideo = buildVideoPage();
         root.addView(pageSeal, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         root.addView(pageOpen, new LinearLayout.LayoutParams(
@@ -146,17 +185,38 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         root.addView(pageFraming, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(pageVideo, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         return root;
     }
 
     private void switchTab(boolean seal) {
+        sealMode = seal;
+        if (videoMode) return;
         pageGrid.setVisibility(View.GONE);
         pageFraming.setVisibility(View.GONE);
         pageSeal.setVisibility(seal ? View.VISIBLE : View.GONE);
         pageOpen.setVisibility(seal ? View.GONE : View.VISIBLE);
         tabSeal.setEnabled(!seal);
         tabOpen.setEnabled(seal);
+    }
+
+    private void switchKind(boolean video) {
+        videoMode = video;
+        tabRow.setVisibility(video ? View.GONE : View.VISIBLE);
+        if (video) {
+            pageSeal.setVisibility(View.GONE);
+            pageOpen.setVisibility(View.GONE);
+            pageGrid.setVisibility(View.GONE);
+            pageFraming.setVisibility(View.GONE);
+            pageVideo.setVisibility(View.VISIBLE);
+        } else {
+            pageVideo.setVisibility(View.GONE);
+            switchTab(sealMode);
+        }
+        tabImgKind.setEnabled(video);
+        tabVidKind.setEnabled(!video);
     }
 
     private void showPage(int which) {
@@ -699,6 +759,182 @@ public class MainActivity extends Activity {
         startActivityForResult(i, REQ_PICK_BATCH);
     }
 
+    /* --------------------------------------------------------------- 视频页 */
+
+    private LinearLayout buildVideoPage() {
+        LinearLayout p = new LinearLayout(this);
+        p.setOrientation(LinearLayout.VERTICAL);
+
+        vidStatus = hint("选一个 .vseal 文件，封面会直接显示（打码），输密码才能播");
+        p.addView(vidStatus);
+
+        Button pick = new Button(this);
+        pick.setText("选择 .vseal");
+        pick.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { pickVideoSeal(); }
+        });
+        p.addView(pick);
+
+        vidCover = new ImageView(this);
+        vidCover.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        vidCover.setBackgroundColor(Color.parseColor("#0f1014"));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        lp.topMargin = dp(8);
+        lp.bottomMargin = dp(8);
+        p.addView(vidCover, lp);
+
+        vidPw = passwordField("密码");
+        p.addView(vidPw);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setPadding(0, dp(8), 0, 0);
+
+        Button saved = new Button(this);
+        saved.setText("已存");
+        saved.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { pickSavedPw(); }
+        });
+        bar.addView(saved, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button store = new Button(this);
+        store.setText("存密码");
+        store.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { storePw(); }
+        });
+        bar.addView(store, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        vidUnlockBtn = new Button(this);
+        vidUnlockBtn.setText("解密并播放");
+        vidUnlockBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { doVideoUnlock(); }
+        });
+        bar.addView(vidUnlockBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        p.addView(bar);
+        p.setVisibility(View.GONE);
+        return p;
+    }
+
+    private void pickVideoSeal() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        startActivityForResult(i, REQ_PICK_VSEAL);
+    }
+
+    private void loadVideoHeader(final Uri uri) {
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    final VidSealer.Header h = VidSealer.readHeader(getContentResolver(), uri);
+                    ui.post(new Runnable() {
+                        public void run() {
+                            vidUri = uri;
+                            vidHeader = h;
+                            vidStatus.setText(h.name + "   "
+                                    + String.format("%.1f", h.dur) + "s   "
+                                    + h.w + "x" + h.h + "   密码解锁后播放");
+                            if (h.cover != null) vidCover.setImageBitmap(h.cover);
+                            else vidCover.setImageDrawable(null);
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        public void run() { toast("打不开：" + e.getMessage()); }
+                    });
+                }
+            }
+        }).start();
+    }
+
+    private void doVideoUnlock() {
+        if (vidUri == null) { toast("先选一个 .vseal 文件"); return; }
+        final String pw = vidPw.getText().toString();
+        if (pw.isEmpty()) { toast("输入密码"); return; }
+        vidUnlockBtn.setEnabled(false);
+        vidStatus.setText("正在解密…");
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    final File out = VidSealer.unseal(MainActivity.this, vidUri, pw);
+                    ui.post(new Runnable() {
+                        public void run() {
+                            vidUnlockBtn.setEnabled(true);
+                            vidStatus.setText("已解密：" + out.getName());
+                            playVideo(out);
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        public void run() {
+                            vidUnlockBtn.setEnabled(true);
+                            vidStatus.setText("解密失败");
+                            String msg = (e instanceof SecurityException)
+                                    ? e.getMessage() : ("解密失败：" + e.getMessage());
+                            toast(String.valueOf(msg));
+                        }
+                    });
+                }
+            }
+        }).start();
+    }
+
+    private void playVideo(File f) {
+        try {
+            Uri u = VideoFileProvider.uriFor(f.getName());
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(u, "video/mp4");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(i);
+        } catch (Exception e) {
+            toast("没有能播放视频的应用：" + e.getMessage());
+        }
+    }
+
+    private void pickSavedPw() {
+        final String[] names = PwStore.names(this);
+        if (names.length == 0) { toast("还没有保存过密码"); return; }
+        new AlertDialog.Builder(this)
+                .setTitle("选一个已存密码")
+                .setItems(names, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        String pw = PwStore.get(MainActivity.this, names[w]);
+                        if (pw != null) vidPw.setText(pw);
+                    }
+                })
+                .show();
+    }
+
+    private void storePw() {
+        final String pw = vidPw.getText().toString();
+        if (pw.length() < 4) { toast("先在密码框输好至少 4 位"); return; }
+        final EditText nameInput = new EditText(this);
+        nameInput.setHint("给这个密码起个名字");
+        new AlertDialog.Builder(this)
+                .setTitle("保存密码")
+                .setView(nameInput)
+                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        String n = nameInput.getText().toString().trim();
+                        if (n.isEmpty()) n = "密码" + (PwStore.names(MainActivity.this).length + 1);
+                        if (n.length() > 24) n = n.substring(0, 24);
+                        try {
+                            PwStore.save(MainActivity.this, n, pw);
+                            toast("已保存「" + n + "」");
+                        } catch (Exception e) {
+                            toast("保存失败：" + e.getMessage());
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     private void pickKey() {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -748,6 +984,8 @@ public class MainActivity extends Activity {
             new Thread(new Runnable() {
                 public void run() { loadSealed(uri); }
             }).start();
+        } else if (req == REQ_PICK_VSEAL) {
+            loadVideoHeader(uri);
         } else if (req == REQ_PICK_KEY) {
             new Thread(new Runnable() {
                 public void run() { loadKey(uri); }
