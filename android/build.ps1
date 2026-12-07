@@ -27,14 +27,17 @@ param(
     [string]$Platform = 'android-29',
     [string]$MinSdk = '29',
     [string]$TargetSdk = '29',
-    [int]$VerCode = 28,
-    [string]$VerName = '2.2.3',
+    [int]$VerCode = 0,
+    [string]$VerName = '2.2.4',
     [string]$ApkName = ''
 )
 
 $ErrorActionPreference = 'Stop'
 
 $proj = $PSScriptRoot
+# Version code follows the same rule as .github/workflows/build.yml:
+# v2.2.4 -> 224, so local builds and CI releases stay installable on top of each other.
+if ($VerCode -le 0) { $VerCode = [int]($VerName -replace '\.', '') }
 if (-not $ApkName) { $ApkName = "imgseal_v$VerName.apk" }
 
 # --- resolve toolchain -------------------------------------------------------
