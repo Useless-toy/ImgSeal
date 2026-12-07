@@ -870,6 +870,7 @@ public class MainActivity extends Activity {
                         }
                     });
                 } catch (final Exception e) {
+                    android.util.Log.e("ImgSeal", "vid unseal fail", e);
                     ui.post(new Runnable() {
                         public void run() {
                             vidUnlockBtn.setEnabled(true);

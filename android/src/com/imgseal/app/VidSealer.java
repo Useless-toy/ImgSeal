@@ -139,6 +139,7 @@ final class VidSealer {
                 try { os.close(); } catch (Exception ignored) {}
             }
         } catch (IOException ioe) {
+            android.util.Log.e("ImgSeal", "vid unseal io", ioe);
             out.delete();
             String m = String.valueOf(ioe.getMessage());
             if (m.contains("BAD_DECRYPT") || m.contains("AEADBadTag") || m.contains("Tag")) {
